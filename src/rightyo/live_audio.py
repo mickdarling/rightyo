@@ -1361,7 +1361,7 @@ class WhisperCppTranscriber:
 @dataclass(frozen=True)
 class _InputStall:
     stalled_ms: int
-    now_ms: int  # Received stream time plus the input wait, used only for merger expiry.
+    received_ms: int
     open_since_ms: int | None
 
 
@@ -2259,10 +2259,12 @@ class LiveProcessor:
                 return
             if self._waiting:
                 tail = self._waiting[-1]
+                previous = tail.barrier_after
                 if (
                     kind == "privacy"
-                    or tail.barrier_after is None
-                    or (kind == "flush" and tail.barrier_after != "privacy")
+                    or previous is None
+                    or (kind == "flush" and previous != "privacy")
+                    or (isinstance(kind, _InputStall) and isinstance(previous, _InputStall))
                 ):
                     tail.barrier_after = kind
                 return
@@ -2465,16 +2467,13 @@ class LiveProcessor:
             return
         try:
             self._drain_results()
-            stall = _InputStall(
-                stalled_ms,
-                self._received_ms + stalled_ms,
-                self._utterance_start if self._utterance else None,
+            self._queue_merger_barrier(
+                _InputStall(
+                    stalled_ms,
+                    self._received_ms,
+                    self._utterance_start if self._utterance else None,
+                )
             )
-            if self._input_stall_cap_ms and stalled_ms >= self._input_stall_cap_ms:
-                self._queue_merger_barrier(stall)
-            elif not self._waiting:
-                # As on each audio frame, a delayed result may itself be a continuation.
-                self._apply_merger_barrier(stall)
         except Exception:
             self.failed = True
             self.close()
@@ -2486,7 +2485,7 @@ class LiveProcessor:
             return
         hold_ms = self._merger.hold_ms
         emitted = self._counter
-        self._merger.due(stall.now_ms, stall.open_since_ms)
+        self._merger.due(stall.received_ms, stall.open_since_ms, stalled_ms=stall.stalled_ms)
         if self._merger.holding and stall.stalled_ms >= self._input_stall_cap_ms:
             # The input can die mid-utterance. Flush the held turn and leave the
             # unfinished audio for the normal input, EOF or cancellation path.

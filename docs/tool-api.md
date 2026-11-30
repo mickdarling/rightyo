@@ -236,7 +236,7 @@ the quiet time before the next speech (at most `window_ms`), and `following` who
 next: `none` (quiet through the window), `same_speaker`, `different_speaker`, or
 `unattributed` (no speaker label on either side, or overlap, or speech was detected but
 recognition produced no text from it; no speaker is invented). An early flush at end of
-input, the input stall hard cap, or a suppressed utterance supplies no new gap observation.
+input, an input stall, or a suppressed utterance supplies no new quiet-gap observation.
 A turn released because a stop phrase followed it does carry an
 observed gap: the stop phrase is the following speech, so `following` names its speaker
 (for example `same_speaker` when the user cancels their own request). The decision model is told that a question or
@@ -519,11 +519,15 @@ most of the gap has passed by then; a held turn is emitted once stream time pass
 end plus the gap with no new speech begun, about 560 ms after finalization at the
 defaults. If speech resumes within the gap, the held turn waits for that utterance to
 finalize (at most `max_utterance_ms` plus the hangover) and is then joined or emitted.
-On stdin and microphone read timeouts (250 ms), elapsed time waiting for input stands
-in for missing stream time when checking the held turn's deadline. Audio delivery resets
-that timer. A brief delivery gap leaves the turn held for its continuation. A sustained
-stall releases it on the first poll at or after the remaining hold expires, once earlier
-recognition results have settled. An utterance opened within the hold still blocks
+On stdin and microphone read timeouts (250 ms), elapsed time waiting for input can
+expire the held turn's deadline. Audio delivery resets that timer. A brief delivery
+gap leaves the turn held for its continuation. A sustained stall releases it on the
+first poll at or after the remaining hold expires, once earlier recognition results
+have been offered and had a chance to join. Received audio determines when the gap
+can be observed and when the owner label is rechecked at the base deadline. A stall
+release before the end of the observation window uses flush semantics: it keeps any
+gap already observed or supported by a bridged backchannel. Otherwise the gap stays
+unobserved. An utterance opened within the hold still blocks
 release until the stall reaches the longest configured hold (merge gap, reply wait,
 complete hold, owner pause or tail join). At that cap the merger flushes its held
 result and the unfinished utterance stays open.

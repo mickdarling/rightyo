@@ -28,6 +28,7 @@ from rightyo.live_audio import (
     _Diarizer,
     _NativeStream,
     _units,
+    _WindowRecovery,
 )
 from rightyo.turn_merge import TurnMerger
 
@@ -122,11 +123,11 @@ class LiveProcessorTests(unittest.TestCase):
         self.assertEqual(len(self.transcribe.call_args.args[1]), 12000 * 32)
         self.assertLessEqual(self.processor.buffered_audio_bytes, 12000 * 32)
 
-    def hold_at_utterance_cap(self, **settings):
+    def hold_at_utterance_cap(self, *, merge_gap_ms=3000, **settings):
         self.reports, self.gaps = [], []
         config = replace(
             self.config,
-            turn_merge_gap_ms=3000,
+            turn_merge_gap_ms=merge_gap_ms,
             reply_wait_ms=1200,
             report=self.reports.append,
             on_post_turn_gap=lambda _, gap: self.gaps.append(gap),
@@ -156,11 +157,35 @@ class LiveProcessorTests(unittest.TestCase):
         self.assertEqual(self.reports, [])
         self.input_stalled(2850, 3100)
         self.assertEqual(len(self.turns), 1)
-        self.assertTrue(self.gaps[0]["observed"])
         self.assertEqual(
             self.reports, ["turn_hold released reason=input_stall stalled_ms=2850 hold_ms=3000"]
         )
         self.assertEqual(self.processor.received_ms, 12000)
+
+    def test_input_stall_release_leaves_unreceived_gap_unobserved(self):
+        self.hold_at_utterance_cap(merge_gap_ms=2000)
+        self.input_stalled(1850)
+        self.assertEqual(len(self.turns), 1)
+        self.assertEqual(self.gaps, [])
+
+    def test_input_stall_does_not_freeze_owner_gap_before_stream_resumes(self):
+        owner = Mock(side_effect=lambda turn: turn["speaker"] == "Speaker A")
+        self.hold_at_utterance_cap(merge_gap_ms=2000, turn_owner_pause_ms=5000, turn_owner=owner)
+        self.processor._diarizer.segments = lambda: [
+            {"start_ms": 0, "end_ms": 12140, "speaker": 1},
+            {"start_ms": 12140, "end_ms": 12500, "speaker": 2},
+        ]
+        self.input_stalled(2000)
+        self.assertEqual(self.turns, [])
+        owner_checks_at_resume = owner.call_count
+        self.transcribe.return_value = document(150, 350, " Speaker B answers.")
+        self.feed(SILENCE, 7)
+        self.feed(VOICE, 10)
+        self.feed(SILENCE, 72)
+        self.assertEqual([turn.speaker_id for turn in self.turns], ["Speaker A"])
+        self.assertEqual(self.gaps[0]["following"], "different_speaker")
+        self.assertEqual(self.gaps[0]["silence_ms"], 340)
+        self.assertEqual(owner_checks_at_resume, 1)
 
     def test_input_stall_hard_cap_leaves_open_utterance_unfinalized(self):
         self.hold_at_utterance_cap()
@@ -233,6 +258,47 @@ class LiveProcessorTests(unittest.TestCase):
             [turn.text for turn in self.turns], ["Rightyo, check the first item. Continue."]
         )
         self.assertEqual(self.reports, [])
+
+    def test_input_stall_waits_for_recovery_and_applies_latest_timeout_on_resume(self):
+        def defer_recovery(recovery):
+            recovery.expires = float("inf")
+
+        first = "Rightyo, check the first item."
+        for reply, expected in (("Continue.", [first + " Continue."]), ("Yeah.", [first, "Yeah."])):
+            with self.subTest(reply=reply):
+                self.turns.clear()
+                self.hold_at_utterance_cap(
+                    merge_gap_ms=2000,
+                    turn_owner_pause_ms=5000,
+                    turn_owner=lambda turn: turn["speaker"] == "Speaker A",
+                    turn_bridge_backchannels=True,
+                )
+                if reply == "Yeah.":
+                    self.processor._diarizer.segments = lambda: [
+                        {"start_ms": 0, "end_ms": 12140, "speaker": 1},
+                        {"start_ms": 12140, "end_ms": 12500, "speaker": 2},
+                    ]
+                self.transcribe.return_value = document(-100, 350, " Rejected timing.")
+                with patch.object(_WindowRecovery, "start", defer_recovery):
+                    self.feed(SILENCE, 7)
+                    self.feed(VOICE, 10)
+                    self.feed(SILENCE, 72)
+                    recovery = self.processor._recovery
+                    self.assertIsNotNone(recovery)
+                    self.assertEqual(self.processor.received_ms, 13780)
+                    # The newer stall expires both the original and a joined hold, below the cap.
+                    self.input_stalled(250, 3600)
+                    self.assertEqual(self.turns, [])
+                    self.transcribe.return_value = document(150, 350, " " + reply)
+                    recovery._run()
+                    self.feed(SILENCE, 1)
+                self.assertEqual([turn.text for turn in self.turns], expected)
+                self.assertEqual(
+                    [report for report in self.reports if "reason=input_stall" in report],
+                    ["turn_hold released reason=input_stall stalled_ms=3600 hold_ms=5000"],
+                )
+                self.processor.finish()
+                self.assertEqual([turn.text for turn in self.turns], expected)
 
     def test_arbitrary_pcm_boundaries_reassemble_without_loss(self):
         self.processor.push_pcm16(VOICE[:10])

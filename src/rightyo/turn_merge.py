@@ -100,12 +100,12 @@ who spoke next, within the time it was held. A request-shaped fragment is held f
 least `reply_wait_ms`, even when it could not be joined (no speaker label, overlap) or
 merging is off; joining still only happens within `gap_ms`. With the defaults the merge
 hold (2,000 ms) is already longer than the reply wait (1,200 ms), so observing the gap
-adds no latency. An early flush (end of input, an input stall hard cap, a suppressed
-utterance) supplies no new gap observation. A turn released because a stop phrase followed
-it is observed, with the stop phrase as the following speech. Cancellation discards the
-held fragment. Speech the caller detected after the held fragment (`heard`) counts
-even when recognition produced no text from it: the gap then
-ends there and the next speaker is `unattributed`, never a quiet gap.
+adds no latency. An early flush (end of input, an input stall, or a suppressed
+utterance) keeps any frozen gap or gap supported by a bridged backchannel. A turn
+released because a stop phrase followed it is observed, with the stop phrase as the
+following speech. Cancellation discards the held fragment. Speech the caller detected
+after the held fragment (`heard`) counts even when recognition produced no text from
+it: the gap ends there and the next speaker is `unattributed`.
 """
 
 from __future__ import annotations
@@ -195,8 +195,8 @@ class TurnMerger:
 
     `offer` takes each finalized fragment in time order. `due` releases the held fragment
     when the hold expires without an open continuation. In live input the caller can
-    add the time spent waiting for PCM when checking expiry. `flush` releases the held
-    fragment at once (for example at EOF), and `discard` drops it on cancellation.
+    supply the time spent waiting for PCM separately to check expiry. `flush` releases
+    the held fragment at once (for example at EOF), and `discard` drops it on cancellation.
     A joined turn never spans more than `max_span_ms`. With `tail_join_ms`
     above 0, an unattributed tail joins the held labelled fragment (see the module notes),
     and a labelled fragment is held at least that long so its tail can arrive.
@@ -623,12 +623,14 @@ class TurnMerger:
         if self._heard_ms is None or start_ms < self._heard_ms:
             self._heard_ms = start_ms
 
-    def due(self, now_ms: int, open_since_ms: int | None) -> None:
+    def due(self, now_ms: int, open_since_ms: int | None, *, stalled_ms: int = 0) -> None:
         """Release the held fragment once its gap has passed with no continuation open.
 
         `open_since_ms` is the earliest audio of an utterance still being collected, or
         None. Its words cannot start before that, so if it opened within the gap the
         fragment stays held until that utterance is finalized and offered.
+        `now_ms` is received stream time for gap evidence and the owner-label recheck.
+        If elapsed input wait (`stalled_ms`) expires the hold early, use flush semantics.
         """
         held = self._held
         if held is None:
@@ -659,13 +661,16 @@ class TurnMerger:
                     self._release(None, quiet=True)
                     return
         deadline = held["end_ms"] + self._hold_ms
-        if now_ms >= deadline and (open_since_ms is None or open_since_ms > deadline):
-            # No fragment arrived through the whole window: quiet, unless speech was
-            # detected that recognition produced no text from.
-            self._release(None, quiet=True)
+        if open_since_ms is None or open_since_ms > deadline:
+            if now_ms >= deadline:
+                # No fragment arrived through the whole window: quiet, unless speech was
+                # detected that recognition produced no text from.
+                self._release(None, quiet=True)
+            elif now_ms + stalled_ms >= deadline:
+                self.flush()
 
     def flush(self) -> None:
-        """Release the held fragment now; its gap is unobserved."""
+        """Release the held fragment now, retaining frozen or bridged gap evidence."""
         self._release(None)
 
     def _release(self, following: dict[str, Any] | None, *, quiet: bool = False) -> None:
