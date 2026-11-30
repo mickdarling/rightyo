@@ -23,6 +23,10 @@ still never joined, nothing is joined into an unattributed held fragment, and a 
 fragment of another speaker is never joined. A turn formed by a tail join, or joining a
 fragment marked `inferred` (edge-attributed words), is marked `"inferred": True`; the key
 is absent otherwise. Live identification roles (#137) use it to withhold owner authority.
+Nearby timeline speakers for unattributed zero-length words are carried internally as
+`speaker_conflict`. They can veto a conflicting speaker label on a join. A fragment
+containing a private or pre-renewal point vetoes every inferred join. Backchannels can
+still bridge, since they are emitted separately with their original attribution.
 A fragment's optional `labelled_spans` (its own-label timeline audio, #148) are joined as
 their concatenation. Fragments are plain dictionaries; the caller turns a released
 fragment into a `Turn` and assigns its utterance id at that moment, so ids stay
@@ -34,10 +38,11 @@ Three opt-in refinements address one thought split into several requests (#216):
 - `complete_hold_ms` holds a `diarization-timeline` turn the end-of-turn model called
   complete for that long after its last word, so a pause the model misjudged can still be
   joined by the same labelled speaker's continuation. Only a labelled continuation of the
-  same speaker joins it (one with edge-attributed words counts, marked `inferred` as on
-  the gap path); tail join never reaches it, so an unattributed fragment is never merged
-  into it. When no one speaks within the hold it costs the hold minus the silence already
-  waited at finalization, and nothing at 0; like any hold, it lasts until an utterance
+  same speaker joins it (including a zero-length edge word attributed within the
+  continuation's run before it reaches the merger, marked `inferred` as on the gap path).
+  Tail join applies only to a turn still waiting for completion. When no one speaks
+  within the hold it costs the hold minus the silence already waited at finalization,
+  and nothing at 0; like any hold, it lasts until an utterance
   opened within it is finalized (at most `max_utterance_ms`), whoever is speaking.
 - `collapse_restarts` drops a restart when a continuation joins a complete-held turn:
   when it opens by repeating the held turn's last three or more words, at least two of
@@ -301,12 +306,15 @@ class TurnMerger:
         Its text is only a configured name (the predicate's judgement); it has no speaker
         label and does not overlap. Off unless merging, `wake_word` and `owner` are all on.
         """
+        evidence = fragment.get("speaker_conflict") or ()
         return (
             self.gap_ms > 0
             and self.wake_word is not None
             and self.owner is not None
             and fragment["speaker"] is None
             and not fragment["overlap"]
+            and evidence is not True
+            and len(evidence) < 2
             and self._predicate(self.wake_word, fragment["text"])
         )
 
@@ -341,6 +349,11 @@ class TurnMerger:
             fragment[key] == held[key] for key in ("speaker", "overlap", "speaker_provenance")
         )
 
+    @staticmethod
+    def _conflicts(fragment: dict[str, Any], speaker: str) -> bool:
+        evidence = fragment.get("speaker_conflict") or ()
+        return evidence is True or any(other != speaker for other in evidence)
+
     def _owner_continues(self, fragment: dict[str, Any]) -> bool:
         """Whether the owner's own labelled fragment continues the held wake word (#230).
 
@@ -352,6 +365,7 @@ class TurnMerger:
         return (
             held is not None
             and self._joinable(fragment)
+            and not self._conflicts(held, fragment["speaker"])
             and fragment["speaker_provenance"] == held["speaker_provenance"]
             and fragment["start_ms"] - held["end_ms"] <= self.gap_ms
             and max(held["end_ms"], fragment["end_ms"]) - held["start_ms"] <= self.max_span_ms
@@ -361,7 +375,7 @@ class TurnMerger:
 
     def _continues(self, fragment: dict[str, Any]) -> bool:
         held = self._held
-        if held is None or not self._joinable(held):
+        if held is None or not self._joinable(held) or self._conflicts(fragment, held["speaker"]):
             return False
         if self._joinable(fragment):
             # The same speaker continuing after a pause (the owner's pause, #735, if longer).
@@ -407,7 +421,7 @@ class TurnMerger:
         if self.breaks_turn is not None and self.breaks_turn(fragment["text"]):
             # A stop phrase must stay a whole turn of its own to be recognized downstream.
             self._release(fragment)
-            self.emit(dict(fragment))
+            self._emit(fragment)
             return
         asked: dict[tuple, int] = {}
         if self._held_pause and (
@@ -559,7 +573,7 @@ class TurnMerger:
             self._base_hold, self._base_passed = base_hold, False
             self._extended, self._base_window = extended, base_window
         else:
-            self.emit(dict(fragment))
+            self._emit(fragment)
 
     def _extension(self, base: int, hold: int) -> tuple[bool, int | None]:
         """Whether a hold is longer than `base`, the hold it would have had, and the
@@ -710,9 +724,14 @@ class TurnMerger:
         elif self.reply_wait_ms and not held_complete and (following is not None or quiet):
             # A turn judged complete keeps an unobserved gap, as without the hold.
             held["post_turn_gap"] = observe_gap(held, following, self._hold_ms)
-        self.emit(held)
+        self._emit(held)
         for backchannel in bridged:
-            self.emit(backchannel)
+            self._emit(backchannel)
+
+    def _emit(self, fragment: dict[str, Any]) -> None:
+        published = dict(fragment)
+        published.pop("speaker_conflict", None)
+        self.emit(published)
 
     @staticmethod
     def _heard_following(held: dict[str, Any], heard: int | None) -> dict[str, Any] | None:

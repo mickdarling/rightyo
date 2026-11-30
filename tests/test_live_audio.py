@@ -13,8 +13,11 @@ import unittest
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from rightyo.addressedness import dismissal_shaped
+from rightyo.contracts import Dismissal, SpeakerPriority, WordAttribution
 from rightyo.live_audio import (
     BYTES_PER_MS,
     FRAME_BYTES,
@@ -30,6 +33,7 @@ from rightyo.live_audio import (
     _units,
     _WindowRecovery,
 )
+from rightyo.tool_events import SpeechEvents
 from rightyo.turn_merge import TurnMerger
 
 SILENCE = bytes(FRAME_BYTES)
@@ -63,6 +67,122 @@ def document(start=0, end=200, text=" Hello."):
     return {"transcription": [{"text": text, "offsets": {"from": start, "to": end}}]}
 
 
+EDGE_PREFIX = "Rightyo, check the first item."
+EDGE_CONTINUATION = "check the next item as well."
+EDGE_WORD = "and"
+EDGE_POINT_MS = 1924350
+EDGE_SETTINGS = {
+    "turn_merge_gap_ms": 3000,
+    "turn_owner_pause_ms": 2500,
+    "turn_complete_hold_ms": 3000,
+    "tail_join_ms": 1000,
+    "edge_attribution_ms": 300,
+    "word_label_coverage": 0.5,
+}
+EDGE_WORD_TIMES = ((170, 730), (730, 950), (950, 1180), (1180, 1430), (1430, 1690), (1690, 1970))
+
+
+class EdgeWordDiarizer(FakeDiarizer):
+    """Authored timeline with a late coverage-only continuation, or a strict one."""
+
+    def __init__(self, config, *, late=True, other_gap=None, wait=False):
+        super().__init__(config)
+        self.late = late
+        self.other_gap = other_gap
+        self.first_shift = 1500 if wait else 0
+        self.through_ms = 0
+
+    def segments(self):
+        result = [
+            {
+                "start_ms": 1920660 + self.first_shift,
+                "end_ms": 1922220 + self.first_shift,
+                "speaker": 1,
+            }
+        ]
+        if self.through_ms < 1926220:
+            return result
+        if self.other_gap is not None:
+            end = EDGE_POINT_MS - self.other_gap
+            result.append({"start_ms": end - 160, "end_ms": end, "speaker": 2})
+        if self.late:
+            # First coverage begins 310 ms after the point, even though the first
+            # ASR word starts 60 ms after it. Every real word meets 50% coverage.
+            for index, (start, end) in enumerate(EDGE_WORD_TIMES):
+                result.append(
+                    {
+                        "start_ms": 1924240 + (420 if index == 0 else start + 10),
+                        "end_ms": 1924240 + end - 10,
+                        "speaker": 1,
+                    }
+                )
+        else:
+            result.append({"start_ms": 1924410, "end_ms": 1926220, "speaker": 1})
+        return result
+
+
+def publish_edge_window(
+    processor,
+    *,
+    first=False,
+    word=EDGE_WORD,
+    continuation=EDGE_CONTINUATION,
+    word_ms=0,
+    wait=False,
+    parts=None,
+):
+    """Feed the real Whisper repair and finalizer at the reported stream times."""
+    if first:
+        offset, duration = 1920600 + processor._diarizer.first_shift, 1620
+        # The second unit's start is repaired by the small-jitter clamp.
+        parts = [(" Rightyo,", 80, 400), (" check the first item.", 70, 1610)]
+    else:
+        offset, duration = 1924240, 1980
+        if parts is None:
+            parts = [(" " + word, 110, 110 + word_ms)]
+            parts.extend(
+                (" " + token, start, end)
+                for token, (start, end) in zip(continuation.split(), EDGE_WORD_TIMES)
+            )
+    finalize_edge_window(
+        processor,
+        offset,
+        duration,
+        parts,
+        25 if first else 26,
+        complete=first and not wait,
+    )
+
+
+def finalize_edge_window(
+    processor,
+    offset,
+    duration,
+    parts,
+    number,
+    complete=False,
+    *,
+    natural_end=False,
+):
+    decoded = {
+        "transcription": [
+            document(start, end, text)["transcription"][0] for text, start, end in parts
+        ]
+    }
+    processor._received_ms = offset + duration
+    processor._diarizer.through_ms = processor.received_ms
+    processor._utterance_start = offset
+    processor._utterance = bytearray(duration * BYTES_PER_MS)
+    processor._voice_start = offset + parts[0][1]
+    processor._utterances = number - 1
+    with patch("rightyo.live_audio._transcribe", return_value=decoded):
+        processor._finalize(
+            processor._diarizer.segments(),
+            complete=complete,
+            natural_end=natural_end,
+        )
+
+
 class LiveProcessorTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -79,6 +199,408 @@ class LiveProcessorTests(unittest.TestCase):
         self.addCleanup(self.asr.stop)
         self.processor = LiveProcessor(self.config, self.turns.append)
         self.addCleanup(self.processor.close)
+
+    def run_edge_word(
+        self,
+        *,
+        word=EDGE_WORD,
+        continuation=EDGE_CONTINUATION,
+        word_ms=0,
+        wait=False,
+        bridge=False,
+        **diarizer,
+    ):
+        reports, inferred, heads, spans = [], [], [], []
+        stop = SpeakerPriority().is_stop_phrase
+        config = replace(
+            self.config,
+            **EDGE_SETTINGS,
+            diarizer=lambda config: EdgeWordDiarizer(config, wait=wait, **diarizer),
+            turn_owner=lambda piece: piece["speaker"] == "Speaker A",
+            turn_bridge_backchannels=bridge,
+            turn_break=lambda text: stop(text) or dismissal_shaped(text),
+            report=reports.append,
+            on_inferred=inferred.append,
+            on_diarized_head=lambda _, head: heads.append(head),
+            on_labelled_spans=lambda _, value: spans.append(value),
+        )
+        processor = LiveProcessor(config, self.turns.append)
+        self.addCleanup(processor.close)
+        publish_edge_window(processor, first=True, wait=wait)
+        self.assertEqual(processor._merger.hold_ms, 3000)
+        self.assertFalse(self.turns)
+        publish_edge_window(processor, word=word, continuation=continuation, word_ms=word_ms)
+        processor.finish()
+        self.assertIn("outcome=salvaged window_id=25", reports[0])
+        self.assertIn("repaired=1", reports[0])
+        if word_ms == 0:
+            self.assertIn(
+                "outcome=salvaged window_id=26 start_ms=1924240 end_ms=1926220",
+                reports[1],
+            )
+            self.assertIn("repaired=1", reports[1])
+        return inferred, heads, spans
+
+    def test_salvaged_zero_length_edge_uses_nearby_labelled_word(self):
+        inferred, heads, spans = self.run_edge_word()
+        self.assertEqual(
+            [(t.text, t.speaker_id, t.start_ms, t.end_ms) for t in self.turns],
+            [(f"{EDGE_PREFIX} {EDGE_WORD} {EDGE_CONTINUATION}", "Speaker A", 1920680, 1926210)],
+        )
+        (turn,) = self.turns
+        self.assertEqual(inferred, [turn.utterance_id])
+        self.assertEqual(heads, [len(EDGE_PREFIX)])
+        self.assertEqual(turn.word_attribution, WordAttribution(5, 7, frozenset({"Speaker A"})))
+        self.assertEqual(spans[0][:2], ((1920680, 1922210), (1924660, 1924960)))
+
+    def test_zero_length_edge_refuses_touching_and_nearby_competing_speaker(self):
+        for gap in (0, 20, 220):
+            with self.subTest(gap=gap):
+                self.turns.clear()
+                inferred, _, _ = self.run_edge_word(late=False, other_gap=gap)
+                self.assertEqual(
+                    [(t.text, t.speaker_id, t.overlap) for t in self.turns],
+                    [
+                        (EDGE_PREFIX, "Speaker A", False),
+                        (EDGE_WORD, None, False),
+                        (EDGE_CONTINUATION, "Speaker A", False),
+                    ],
+                )
+                self.assertEqual(inferred, [])
+
+    def test_segment_touching_window_from_outside_only_blocks_attribution(self):
+        class Diarizer(EdgeWordDiarizer):
+            def segments(self):
+                return [
+                    {"start_ms": 1924100, "end_ms": 1924240, "speaker": 1},
+                    {"start_ms": 1924740, "end_ms": 1926220, "speaker": 1},
+                ]
+
+        processor = LiveProcessor(
+            replace(self.config, **EDGE_SETTINGS, diarizer=Diarizer),
+            self.turns.append,
+        )
+        self.addCleanup(processor.close)
+        publish_edge_window(processor, parts=[(" and", 0, 0), (" check", 500, 800)])
+        processor.finish()
+        self.assertEqual(
+            [(t.text, t.speaker_id) for t in self.turns],
+            [
+                ("and", None),
+                ("check", "Speaker A"),
+            ],
+        )
+
+    def test_competing_speaker_blocks_tail_join_after_wait(self):
+        # The previous turn ends 640 ms before the point, inside the 1000 ms tail
+        # window. Touching evidence already blocks edge attribution on main.
+        inferred, _, _ = self.run_edge_word(late=False, other_gap=0, wait=True)
+        self.assertEqual(
+            [(t.text, t.speaker_id) for t in self.turns],
+            [(EDGE_PREFIX, "Speaker A"), (EDGE_WORD, None), (EDGE_CONTINUATION, "Speaker A")],
+        )
+        self.assertEqual(inferred, [])
+
+    def test_conflicting_point_backchannel_is_published_separately(self):
+        inferred, _, _ = self.run_edge_word(word="yeah", other_gap=0, late=False, bridge=True)
+        self.assertEqual(
+            [(t.text, t.speaker_id) for t in self.turns],
+            [
+                (f"{EDGE_PREFIX} {EDGE_CONTINUATION}", "Speaker A"),
+                ("yeah", None),
+            ],
+        )
+        self.assertEqual(inferred, [])
+        self.assertTrue(all("speaker_conflict" not in t.to_dict() for t in self.turns))
+
+    def test_unlabelled_guest_points_block_tail_join_without_labelled_neighbour(self):
+        # Both points are inside B's segment; a zero-length unit has no strict label.
+        config = replace(
+            self.config,
+            **EDGE_SETTINGS,
+            diarizer=lambda config: EdgeWordDiarizer(config, wait=True, other_gap=-40),
+        )
+        processor = LiveProcessor(config, self.turns.append)
+        self.addCleanup(processor.close)
+        publish_edge_window(processor, first=True, wait=True)
+        self.assertTrue(processor._merger.holding)
+        publish_edge_window(processor, parts=[(" guest", 110, 110), (" words", 130, 130)])
+        processor.finish()
+        self.assertEqual(
+            [(t.text, t.speaker_id) for t in self.turns],
+            [(EDGE_PREFIX, "Speaker A"), ("guest words", None)],
+        )
+
+    def test_point_at_privacy_off_does_not_enter_public_owner_turn(self):
+        events = SpeechEvents()
+        events.start("causal-test", duck=True)
+        events.duck(True, now_ms=EDGE_POINT_MS - 100)
+        events.duck(False, now_ms=EDGE_POINT_MS)
+
+        def private(start, end):
+            return events.heard_ducked(SimpleNamespace(start_ms=start, end_ms=end))
+
+        self.assertTrue(private(EDGE_POINT_MS, EDGE_POINT_MS))
+        self.assertFalse(private(EDGE_POINT_MS, 1926210))
+        for late in (True, False):
+            with self.subTest(coverage_only=late):
+                turns, private_turns = [], []
+                config = replace(
+                    self.config,
+                    **EDGE_SETTINGS,
+                    private=private,
+                    diarizer=lambda config: EdgeWordDiarizer(config, late=late),
+                    on_private_turn_audio=lambda turn, _: private_turns.append(turn),
+                )
+                processor = LiveProcessor(config, turns.append)
+                self.addCleanup(processor.close)
+                publish_edge_window(processor)
+                processor.finish()
+                public = [t for t in turns if not events.heard_ducked(t)]
+                self.assertEqual(
+                    [(t.text, t.speaker_id) for t in public],
+                    [
+                        (EDGE_CONTINUATION, "Speaker A"),
+                    ],
+                )
+                self.assertEqual(
+                    [(t.text, t.speaker_id) for t in private_turns], [(EDGE_WORD, None)]
+                )
+
+    def finalize_stale_negation(self, processor):
+        processor._unlabelled_before_ms = 1901
+        processor._diarizer.segments = lambda: []
+        finalize_edge_window(
+            processor,
+            1800,
+            200,
+            [(" Don't", 100, 100), (" stop.", 110, 180)],
+            2,
+        )
+        processor.finish()
+
+    def test_renewal_keeps_zero_length_negation_with_stop(self):
+        events = SpeechEvents()
+        events.start(self.config.session_id, dismissal=Dismissal())
+        stop = SpeakerPriority().is_stop_phrase
+
+        def publish(turn):
+            self.turns.append(turn)
+            events.transcript(turn, now_ms=turn.end_ms, expect_decision=False)
+
+        processor = LiveProcessor(replace(self.config, turn_break=stop, **EDGE_SETTINGS), publish)
+        self.addCleanup(processor.close)
+        self.finalize_stale_negation(processor)
+        self.assertEqual(
+            (
+                [t.text for t in self.turns],
+                [e["scope"] for e in events.drain() if e["type"] == "dismiss"],
+            ),
+            (["Don't stop."], []),
+        )
+
+    def test_renewal_preserves_held_gap_before_zero_length_word(self):
+        gaps = []
+        processor = LiveProcessor(
+            replace(
+                self.config,
+                edge_attribution_ms=300,
+                turn_merge_gap_ms=1200,
+                reply_wait_ms=1200,
+                on_post_turn_gap=lambda _, gap: gaps.append(gap),
+            ),
+            self.turns.append,
+        )
+        self.addCleanup(processor.close)
+        finalize_edge_window(processor, 1000, 200, [(" Check the time.", 0, 200)], 1)
+        self.assertTrue(processor._merger.holding)
+        self.finalize_stale_negation(processor)
+        self.assertEqual(
+            gaps,
+            [
+                {
+                    "observed": True,
+                    "window_ms": 1200,
+                    "silence_ms": 700,
+                    "following": "unattributed",
+                },
+            ],
+        )
+        self.assertEqual([t.text for t in self.turns], ["Check the time.", "Don't stop."])
+
+    def test_private_status_survives_a_zero_length_word(self):
+        events = SpeechEvents()
+        events.start(self.config.session_id, duck=True)
+        events.duck(True, now_ms=0)
+        private_turns = []
+        processor = LiveProcessor(
+            replace(
+                self.config,
+                **EDGE_SETTINGS,
+                private=lambda start, end: events.heard_ducked(
+                    SimpleNamespace(start_ms=start, end_ms=end),
+                ),
+                on_private_turn_audio=lambda turn, _: private_turns.append(turn),
+            ),
+            lambda turn: events.transcript(turn, now_ms=turn.end_ms, expect_decision=False),
+        )
+        self.addCleanup(processor.close)
+        processor._diarizer.segments = lambda: []
+        finalize_edge_window(
+            processor,
+            1000,
+            120,
+            [
+                (" Are", 20, 40),
+                (" you", 40, 40),
+                (" listening?", 40, 100),
+            ],
+            1,
+        )
+        processor.finish()
+        output = events.drain()
+        self.assertEqual([e["action"] for e in output if e["type"] == "privacy"], ["status"])
+        self.assertFalse(any(e["type"] == "transcript" for e in output))
+        self.assertEqual([turn.text for turn in private_turns], ["Are you listening?"])
+
+    def test_private_exit_window_keeps_group_and_vetoes_zero_length_word_timing(self):
+        for privacy_end in (40, 60):
+            with self.subTest(privacy_word_end_ms=privacy_end):
+                private_turns = []
+                processor = LiveProcessor(
+                    replace(
+                        self.config,
+                        **EDGE_SETTINGS,
+                        private=lambda *_: True,
+                        on_private_turn_audio=lambda turn, _: private_turns.append(turn),
+                    ),
+                    self.turns.append,
+                )
+                self.addCleanup(processor.close)
+                processor._diarizer.segments = lambda: []
+                processor._vad = Mock(available=True, chunk_ms=20)
+                processor._frame_private = True
+                processor._utterance_vad = bytes(20) + b"\x01" * 80 + bytes(20)
+                finalize_edge_window(
+                    processor,
+                    1000,
+                    120,
+                    [
+                        (" Rightyo,", 20, 40),
+                        (" privacy", 40, privacy_end),
+                        (" off.", privacy_end, 100),
+                    ],
+                    1,
+                    natural_end=True,
+                )
+                processor.finish()
+                self.assertEqual([t.text for t in private_turns], ["Rightyo, privacy off."])
+                (turn,) = private_turns
+                if privacy_end == 40:
+                    self.assertEqual((turn.acoustic_span_ms, turn.exit_timings), (None, ()))
+                    self.assertFalse(turn.recognition_complete)
+                else:
+                    self.assertEqual(turn.acoustic_span_ms, (1020, 1100))
+                    self.assertEqual(len(turn.exit_timings), 3)
+                    self.assertTrue(turn.recognition_complete)
+
+    def test_outside_edge_blocker_does_not_overflow_valid_backlog_window(self):
+        processor = LiveProcessor(replace(self.config, **EDGE_SETTINGS), self.turns.append)
+        self.addCleanup(processor.close)
+        processor._diarizer.segments = lambda: []
+
+        def defer_recovery(recovery):
+            recovery.expires = float("inf")
+
+        with (
+            patch.object(_WindowRecovery, "start", defer_recovery),
+            # Leave room for 60 ms of PCM, the base entry and two units with five chars.
+            patch("rightyo.live_audio.ASR_HELD_BYTES", 3988),
+        ):
+            finalize_edge_window(processor, 1000, 60, [(" rejected", -100, 40)], 1)
+            recovery = processor._recovery
+            self.assertIsNotNone(recovery)
+            processor._diarizer.segments = lambda: [
+                {"start_ms": 1850, "end_ms": 1950, "speaker": 2},
+            ]
+            finalize_edge_window(processor, 2000, 60, [(" a", 0, 0), (" go", 20, 50)], 2)
+            packet = processor._waiting[-1]
+            self.assertFalse(packet.overflow, "the valid 3988-byte window became a loss barrier")
+            self.assertEqual(packet.held_bytes(), 3988)
+            self.transcribe.return_value = document(0, 40, " Recovered.")
+            recovery._run()
+            processor.finish()
+        self.assertEqual([t.text for t in self.turns], ["Recovered.", "a go"])
+        self.assertEqual(processor.skipped_utterances, 0)
+
+    def test_labelled_guest_word_does_not_join_either_owner_clause(self):
+        self.run_edge_word(late=False, other_gap=-20, word_ms=20)
+        self.assertEqual(
+            [(t.text, t.speaker_id) for t in self.turns],
+            [
+                (EDGE_PREFIX, "Speaker A"),
+                (EDGE_WORD, "Speaker B"),
+                (EDGE_CONTINUATION, "Speaker A"),
+            ],
+        )
+
+    def test_overlapping_continuation_does_not_join_owner(self):
+        self.run_edge_word(late=False, other_gap=-100)
+        self.assertEqual(
+            [(t.text, t.speaker_id, t.overlap) for t in self.turns],
+            [
+                (EDGE_PREFIX, "Speaker A", False),
+                (EDGE_WORD, None, False),
+                ("check", None, True),
+                ("the next item as well.", "Speaker A", False),
+            ],
+        )
+
+    def test_multiword_unlabelled_speech_stays_separate(self):
+        inferred, _, _ = self.run_edge_word(word="some other words")
+        self.assertEqual(
+            [(t.text, t.speaker_id) for t in self.turns],
+            [
+                (EDGE_PREFIX, "Speaker A"),
+                ("some other words", None),
+                (EDGE_CONTINUATION, "Speaker A"),
+            ],
+        )
+        self.assertEqual(inferred, [])
+
+    def test_stop_and_dismissal_stay_separate_from_zero_length_edge(self):
+        for word, continuation in (
+            ("stop", EDGE_CONTINUATION),
+            (EDGE_WORD, "stop"),
+            ("quiet", EDGE_CONTINUATION),
+            (EDGE_WORD, "forget it"),
+        ):
+            with self.subTest(word=word, continuation=continuation):
+                self.turns.clear()
+                self.run_edge_word(late=False, word=word, continuation=continuation)
+                self.assertEqual([t.text for t in self.turns], [EDGE_PREFIX, word, continuation])
+
+    def test_dismissal_with_zero_length_space_stays_separate_from_edge_word(self):
+        config = replace(
+            self.config,
+            **EDGE_SETTINGS,
+            diarizer=lambda config: EdgeWordDiarizer(config, late=False),
+            turn_break=dismissal_shaped,
+        )
+        processor = LiveProcessor(config, self.turns.append)
+        self.addCleanup(processor.close)
+        publish_edge_window(
+            processor,
+            parts=[(" and", 110, 110), (" forget", 170, 730), (" ", 730, 730), ("it", 730, 950)],
+        )
+        processor.finish()
+        self.assertEqual(
+            [(t.text, t.speaker_id) for t in self.turns],
+            [
+                ("and", None),
+                ("forget it", "Speaker A"),
+            ],
+        )
 
     def feed(self, frame, count):
         for _ in range(count):
