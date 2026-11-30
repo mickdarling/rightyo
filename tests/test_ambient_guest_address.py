@@ -13,6 +13,7 @@ from rightyo.contracts import (
     Conversation,
     Dismissal,
     SpeakerPriority,
+    WordAttribution,
 )
 from rightyo.live_speaker_id import EnrolledRoles
 from rightyo.tool_events import SpeechEvents
@@ -35,7 +36,9 @@ class AmbientGuestAddressTests(unittest.TestCase):
                 owners=("owner", LABEL_OWNER), trusted=("trusted",), owner_only=owner_only
             )
         )
-        roles.source = SimpleNamespace(binding=self.bindings.get)
+        roles.source = SimpleNamespace(
+            binding=self.bindings.get, take_presence_score=lambda label, *_: label == GUEST
+        )
         self.events = SpeechEvents(request_control=request_control)
         self.events.start(
             SESSION,
@@ -67,6 +70,11 @@ class AmbientGuestAddressTests(unittest.TestCase):
         current = turn(
             uid, at, at + 1000, text, speaker, provenance="diarization-timeline", overlap=overlap
         )
+        if speaker == GUEST and not inferred:
+            current = replace(
+                current,
+                word_attribution=WordAttribution(len(text.split()), 0, frozenset({speaker})),
+            )
         self.events.transcript(current, current.end_ms, inferred=inferred)
         self.events.decision(decided(current, label, **decision), current.end_ms)
         output = self.events.drain()

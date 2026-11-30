@@ -18,7 +18,7 @@ from test_conversation import SESSION, decided, turn
 from test_duck_mode import HOSTED_CONSUMERS, enrolled, heard
 from test_live_speaker_id import ENTRIES, ScriptedEmbedder, settings, unit, wait_for
 
-from rightyo.contracts import SpeakerPriority
+from rightyo.contracts import SpeakerPriority, WordAttribution
 from rightyo.live_audio import LiveConfig, LiveProcessor
 from rightyo.live_speaker_id import EnrolledRoles, ShadowSpeakerId
 from rightyo.prototype import PCM_BYTES_PER_MS, PrototypeConfig, PrototypeController, PrototypeError
@@ -529,7 +529,7 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(
                 [e["type"] for e in output], ["transcript"] if policy == "publish" else []
             )
-            self.assertFalse(self.events._others_present(current))
+            self.assertFalse(self.events._others_present_restrict(current))
             self.assertEqual(ctl._memory.retained_ids, set())
             self.assertEqual(self.events._memory.retained_ids, set())
             self.assertTrue(self.events.self_voice.excludes_answer(0))
@@ -540,7 +540,7 @@ class SessionTests(unittest.TestCase):
             self.assertIsNone(self.events._engaged)
             owner = turn("z", 3100, 4000, "x", "a")
             self.assertIn("request", [e["type"] for e in self.accept(owner)])
-            self.assertFalse(self.events._others_present(owner))
+            self.assertFalse(self.events._others_present_restrict(owner))
 
     def test_self_precedes_renewed_label_scoring(self):
         ctl = self.session(self_voice={"enabled": True, "echo_only_min_fraction": 0.7})
@@ -681,9 +681,14 @@ class SessionTests(unittest.TestCase):
             roles = enrolled()
             self.shadow.self_bound = lambda _: True
             self.shadow.binding = lambda _: ("unknown", "owner")
+            self.shadow.take_presence_score = lambda label, uid, _: label == "other" and uid == "x"
             roles.source = self.shadow
             self.events._priority, self.events._per_turn = roles, True
-            output = self.accept(heard("x", 2000, 4000, "Unit x x", "other"))
+            guest = replace(
+                heard("x", 2000, 4000, "Unit x x", "other"),
+                word_attribution=WordAttribution(3, 0, frozenset({"other"})),
+            )
+            output = self.accept(guest)
             self.assertEqual(output[0]["turn"]["role"], "participant")
             self.assertIn("request", [e["type"] for e in output])
             self.assertEqual(list(self.events._cue_voices), [(4000, "other", None)])

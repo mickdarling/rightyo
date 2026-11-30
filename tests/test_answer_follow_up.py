@@ -14,6 +14,7 @@ from rightyo.contracts import (
     ContractError,
     Conversation,
     SpeakerPriority,
+    WordAttribution,
 )
 from rightyo.live_speaker_id import EnrolledRoles
 from rightyo.prototype import PrototypeConfig, PrototypeController
@@ -42,7 +43,10 @@ class AnswerFollowUpTests(unittest.TestCase):
         self.bindings = {"Speaker A": ("bound", identity), "Speaker B": ("bound", "guest")}
         owners = ("Speaker A",) if label_owner else ("owner", "second-owner")
         roles = EnrolledRoles(SpeakerPriority(owners=owners), follow_up_min_probability=0.5)
-        roles.source = SimpleNamespace(binding=self.bindings.get)
+        roles.source = SimpleNamespace(
+            binding=self.bindings.get,
+            take_presence_score=lambda label, uid, _: label == "Speaker B" and uid == "guest",
+        )
         self.notes = []
         self.events = SpeechEvents(request_control=True, report=self.notes.append)
         self.events.start(
@@ -231,6 +235,9 @@ class AnswerFollowUpTests(unittest.TestCase):
                         "The bus is early.",
                         "Speaker B",
                         provenance="diarization-timeline",
+                    )
+                    guest = replace(
+                        guest, word_attribution=WordAttribution(4, 0, frozenset({"Speaker B"}))
                     )
                     self.events.transcript(guest, guest.end_ms, expect_decision=False)
                 elif veto == "meeting":

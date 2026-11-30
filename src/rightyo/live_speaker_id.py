@@ -56,7 +56,7 @@ import sys
 import threading
 from array import array
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from rightyo.contracts import SpeakerPriority
 from rightyo.enroll import (
@@ -83,10 +83,12 @@ MIN_RING_MS = 10000
 MAX_RING_MS = 600000
 QUEUE_SIZE = 4
 MAX_BINDING_RECEIPTS = 64
+MAX_PRESENCE_SCORES = 64
+PresenceScore = bool | Literal["pending"] | None
 SELF_BIND_MARGIN = 0.10
 RECEIPT_MARGIN = SELF_BIND_MARGIN
-# A privacy-entry voice check (hailing-station #735) waits at most this long for the worker;
-# a check not done by then refuses, the safe failure. At most this many wait at once.
+# A privacy-entry voice check (hailing-station #735) or a missing-head owner vocative
+# (#340) waits at most this long for the worker. An unfinished check refuses.
 ENTRY_CHECK_TIMEOUT_S = 2.0
 ENTRY_CHECKS = 4
 PRIVATE_TURN_MAX_BYTES = 10 * SAMPLE_RATE * 2
@@ -629,7 +631,7 @@ class ShadowSpeakerId:
         self._embedder_factory = embedder_factory
         self._entries = entries
         self._queue: queue.Queue[
-            tuple[int, str, int, int, bytes, bool, str | None, threading.Event | None]
+            tuple[int, str, int, int, bytes, bool, str | None, bool, threading.Event | None]
         ] = queue.Queue(maxsize=queue_size)
         # Privacy-entry voice checks (#735), taken before queued turns: a caller waits on one.
         self._checks: queue.Queue[_EntryCheck | _ExitCheck] = queue.Queue(maxsize=ENTRY_CHECKS)
@@ -654,7 +656,11 @@ class ShadowSpeakerId:
         # Rotate on any self-binding change so all three labels are covered across time.
         self._self_generation = object()
         self._first_binds: dict[str, BindingReceipt] = {}
+        self._presence_scores: dict[tuple[str, str], dict[str, float]] = {}
+        # Live jobs only, from queue admission through scoring or discard.
+        self._pending_presence_scores: set[tuple[int, str, str]] = set()
         self._epoch_lock = threading.Lock()
+        self._presence_settled = threading.Condition(self._epoch_lock)
         self.scored_seconds = 0.0
         self._stop = threading.Event()  # discard pending work and exit
         self._closing = threading.Event()  # finish pending work, then exit
@@ -739,6 +745,57 @@ class ShadowSpeakerId:
                 identity,
                 evidence is not None and evidence.self_bound,
                 self._self_generation,
+            )
+
+    def take_presence_score(self, label, utterance_id, owners) -> PresenceScore:
+        """Read a turn's below-owner verdict, pending work, or None for no score."""
+        with self._epoch_lock:
+            if self._stop.is_set():
+                return None
+            scores = self._presence_scores.pop((label, utterance_id), None)
+            compared_owners = (self._compared or frozenset()).intersection(owners)
+            if scores is not None:
+                # A worker failure leaves completed evidence valid until a speaker forget.
+                if not compared_owners or not all(
+                    owner in scores and math.isfinite(scores[owner]) for owner in compared_owners
+                ):
+                    return None
+                return all(
+                    scores[owner] < self.settings.bind_threshold for owner in compared_owners
+                )
+            if (
+                not self._off.is_set()
+                and (compared_owners or self._compared is None)
+                and (self._epoch, label, utterance_id) in self._pending_presence_scores
+            ):
+                return "pending"
+            return None
+
+    def matches_owner_turn(self, label, utterance_id, owner) -> bool:
+        """Check the bound owner against this turn's scores, waiting only for its live job."""
+        with self._presence_settled:
+            epoch = self._epoch
+            pending = (epoch, label, utterance_id)
+            if not self._presence_settled.wait_for(
+                lambda: pending not in self._pending_presence_scores or not self.active,
+                timeout=ENTRY_CHECK_TIMEOUT_S,
+            ):
+                return False
+            scores = self._presence_scores.get((label, utterance_id))
+            return (
+                self.active
+                and self._epoch == epoch
+                and self.binding(label) == ("bound", owner)
+                and scores is not None
+                and scores.keys() == self._compared
+                and owner in scores
+                and math.isfinite(scores[owner])
+                and scores[owner] >= self.settings.bind_threshold
+                and all(
+                    math.isfinite(score) and scores[owner] >= score + RECEIPT_MARGIN
+                    for identity, score in scores.items()
+                    if identity != owner
+                )
             )
 
     def first_bind_identity(self, label: str, utterance_id: str) -> str | None:
@@ -860,19 +917,32 @@ class ShadowSpeakerId:
                 return
             try:
                 done = threading.Event() if wait else None
-                self._offer(
-                    self._queue,
-                    (
-                        epoch,
-                        turn.speaker_id,
-                        turn.end_ms - turn.start_ms,
-                        labelled_ms,
-                        pcm,
-                        score_self,
-                        turn.utterance_id if self.settings.roles and not inferred else None,
-                        done,
-                    ),
+                utterance_id = turn.utterance_id if self.settings.roles else None
+                item = (
+                    epoch,
+                    turn.speaker_id,
+                    turn.end_ms - turn.start_ms,
+                    labelled_ms,
+                    pcm,
+                    score_self,
+                    utterance_id,
+                    inferred,
+                    done,
                 )
+                with self._epoch_lock:
+                    if epoch != self._epoch or not self.active:
+                        return
+                    if utterance_id is not None:
+                        self._pending_presence_scores.add((epoch, turn.speaker_id, utterance_id))
+                try:
+                    self._offer(self._queue, item)
+                except Exception:
+                    self._settle_presence_score(epoch, turn.speaker_id, utterance_id)
+                    raise
+                if self._off.is_set() or self._stop.is_set():
+                    # A late enqueue can miss the worker's final drain.
+                    self._discard_queue()
+                    return
                 if done is not None:
                     while not done.wait(0.05):
                         # Admission can race the worker's final drain. Never leave a
@@ -894,7 +964,7 @@ class ShadowSpeakerId:
                 self._diagnostic[0].cancel("busy")
         try:
             target.put_nowait(item)
-        except queue.Full:
+        except Exception:
             self._foreground_done()
             raise
 
@@ -1088,9 +1158,7 @@ class ShadowSpeakerId:
                         break
                     self._score(embedder, prints, *item[:-1])
                 finally:
-                    self._foreground_done()
-                    if item[-1] is not None:
-                        item[-1].set()
+                    self._finish_turn_job(item)
         except Exception:  # noqa: BLE001 - any failure switches shadow ID off, once
             self._off.set()
             if not self._stop.is_set():
@@ -1098,7 +1166,9 @@ class ShadowSpeakerId:
         finally:
             if profile_pending:
                 self._report("self_profile voices=0 unavailable reason=worker")
-            self._off.set()
+            with self._epoch_lock:
+                self._off.set()
+                self._presence_settled.notify_all()
             self._discard_queue()
             self._release_checks()
             with self._admission:
@@ -1123,6 +1193,9 @@ class ShadowSpeakerId:
             self._epoch += 1
             self._binding_revisions = {}
             self._first_binds.clear()
+            self._presence_scores.clear()
+            self._pending_presence_scores.clear()
+            self._presence_settled.notify_all()
             self._labels = {}
             self._bound_ids = set()
             self.scored_seconds = 0.0
@@ -1142,6 +1215,7 @@ class ShadowSpeakerId:
         pcm: bytes,
         in_window: bool = False,
         utterance_id: str | None = None,
+        inferred: bool = False,
     ):
         if not prints and not in_window:
             return
@@ -1236,6 +1310,7 @@ class ShadowSpeakerId:
                 if (
                     epoch == 0
                     and not state.ever_bound
+                    and not inferred
                     and utterance_id is not None
                     and turn_score is not None
                     and math.isfinite(turn_score)
@@ -1255,6 +1330,12 @@ class ShadowSpeakerId:
                 state.ever_bound = True
                 self._bound_ids.add(state.identity)
             self._labels[label] = state
+            if utterance_id is not None and turn_scores:
+                self._pending_presence_scores.discard((epoch, label, utterance_id))
+                if len(self._presence_scores) >= MAX_PRESENCE_SCORES:
+                    del self._presence_scores[next(iter(self._presence_scores))]
+                self._presence_scores[label, utterance_id] = turn_scores
+                self._presence_settled.notify_all()
             self.scored += 1
             # In the same epoch as its binding: never counted after a `forget`.
             if comparable:
@@ -1451,9 +1532,20 @@ class ShadowSpeakerId:
                 item = self._queue.get_nowait()
             except queue.Empty:
                 return
-            self._foreground_done()
-            if item[-1] is not None:
-                item[-1].set()
+            self._finish_turn_job(item)
+
+    def _finish_turn_job(self, item) -> None:
+        epoch, label, _, _, _, _, utterance_id, _, done = item
+        self._settle_presence_score(epoch, label, utterance_id)
+        self._foreground_done()
+        if done is not None:
+            done.set()
+
+    def _settle_presence_score(self, epoch, label, utterance_id) -> None:
+        if utterance_id is not None:
+            with self._epoch_lock:
+                self._pending_presence_scores.discard((epoch, label, utterance_id))
+                self._presence_settled.notify_all()
 
     # ------------------------------------------------------------------ teardown
 
@@ -1466,6 +1558,8 @@ class ShadowSpeakerId:
             if self._thread.is_alive():
                 self._thread.join(CLOSE_DRAIN_SECONDS)
         self._stop.set()
+        with self._epoch_lock:
+            self._presence_settled.notify_all()
         with self._admission:
             if self._diagnostic is not None:
                 self._diagnostic[0].cancel("no_turn_embedding")
@@ -1495,6 +1589,7 @@ class ShadowSpeakerId:
         # Each line is formatted on its own and best-effort, so one bad value never costs
         # the others (and the summary always follows).
         with self._epoch_lock:
+            self._presence_scores.clear()
             labels = dict(self._labels)
         for label in sorted(labels):
             with contextlib.suppress(Exception):
@@ -1649,6 +1744,16 @@ class EnrolledRoles(ConfiguredPriorityProvider):
         binding = None if entry.state == "unbound" else (entry.state, entry.identity)
         expected = None if binding is None else (turn.utterance_id, turn.speaker_id, binding)
         return entry if self._resolved == expected else None
+
+    def take_presence_score(self, label, utterance_id) -> PresenceScore:
+        """Read only the scored turn's evidence, independent of the label's running mean."""
+        return self.source.take_presence_score(label, utterance_id, self.priority.owners)
+
+    def matches_owner_turn(self, turn) -> bool:
+        owner = self.resolved_owner_identity(turn)
+        return owner is not None and self.source.matches_owner_turn(
+            turn.speaker_id, turn.utterance_id, owner
+        )
 
     def same_identity_count(self, entries, *, current, engaged) -> int:
         """Count entries tied to both the bound turn and its engaged comparison partner."""

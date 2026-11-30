@@ -829,7 +829,7 @@ events. The object accepts the following optional keys.
 | `appendix_ms` | 0 (off) | 0 to 5,000 | How soon after a request ends the same speaker's next turn counts as an appendix to it (see below) |
 | `cue_when_others_ms` | 0 (off) | 0 to 120,000 | Apply the meeting attention bar automatically while another voice was recently heard (see below) |
 | `presence_min_ms` | 1,000 | 0 to 120,000 | Minimum other-turn duration (`end_ms - start_ms`) for presence evidence |
-| `presence_min_words` | 3 | 0 to 1,000 | Minimum whitespace-separated word count for presence evidence |
+| `presence_min_words` | 3 | 0 to 1,000 | Minimum word count for presence evidence, using strictly diarized words with live speaker roles |
 | `require_guest_address` | false | true or false | In ambient listening, require an opening name from anyone other than the voiceprint-bound owner and reserve follow-ups for that owner |
 | `require_cue` | false | true or false | Whether a follow-up must also carry a cue that it continues the exchange (see below) |
 | `cue_min_attend` | absent (off) | above 0 to 1 | With `require_cue`, the attend probability at which a follow-up needs no cue |
@@ -837,23 +837,44 @@ events. The object accepts the following optional keys.
 
 With the default guest policy and `cue_when_others_ms` above zero ([#283](https://github.com/mickdarling/rightyo/issues/283)),
 while another voice is present, RightyO applies the meeting bar automatically to **all
-attention**, including direct model `attend` decisions. Every request needs owner
-authority and the configured assistant's name; inferred and unlabelled turns fail closed,
-as do sessions without speaker roles. No turn is promoted as a conversation follow-up.
-The same meeting `ask_anywhere` policy may promote an owner's named abstention (never an
-`ignore`), with `others_present: "ask_anywhere"` in its evidence. The assistant's name
+attention**, including direct model `attend` decisions. The usual bar requires owner
+authority and the configured assistant's name. A currently voiceprint-bound owner can
+also pass the attention bar with a strictly diarized opening vocative (#292). If the
+opening character span is unavailable, the configured opening name qualifies when the
+retained words are all strictly attributed to the owner's label and this turn's own
+voiceprint meets the owner's bind threshold and leads every other enrolled voice by
+at least the first-bind receipt margin (0.10). This can happen after a restart replaces
+the original opening words. A queued score has up to two seconds to settle. If the
+check still lacks a qualifying score, the decision keeps `head_unknown`. The
+content-free diagnostic `attention_passed reason=owner_vocative_fallback` records this
+pass. The authority rules for stop phrases, dismissal, override and supersession still
+apply, including when the inference flag survives a restart. No turn is promoted as a
+conversation follow-up.
+With settled presence evidence, the meeting `ask_anywhere` policy may promote an owner's
+named abstention, with `others_present: "ask_anywhere"` in its evidence. The assistant's name
 may occur anywhere, including configured variants and the meeting policy's split names.
 The presence window lasts this many milliseconds after an eligible other turn ends.
-An eligible turn must meet both `conversation.presence_min_ms` and
-`conversation.presence_min_words`. These minimums apply only to the other-voice presence
-bar, not to the answered-by-other check, which can recognize a short answer.
+With live per-turn roles, eligibility requires an unoverlapped diarization-timeline
+label, the configured minimum turn duration, and at least the configured minimum
+number of strict words. Strict words must form a majority of the attributed words and
+all carry that turn's label. The turn's own silence-trimmed, same-label audio must
+produce a finite cosine score below `speaker_id.bind_threshold` against every configured
+owner reference loaded for that model, with at least one such reference. A worker
+failure preserves scores already committed in the current speaker epoch. Short turns
+and scoring attempts that finish without a usable comparison supply no presence evidence.
+With session-label roles or speaker identification off, presence still uses the
+finalized speaker label, elapsed duration and whitespace-separated word count.
+The answered-by-other check can recognize a short answer.
 While engaged, another voice differs from the engaged speaker; without engagement it
 differs from the current turn's speaker, so a first direct request is protected too.
-The verdict is snapshotted when each public turn is accepted, like meeting and media.
-Privacy changes, speaker resets, later speech and mode toggles cannot change that turn's
-bar while its decision is pending. A speaker reset clears reusable voice history, but
-retains these content-free per-turn verdicts until normal transcript retention expires.
-Session teardown clears the verdicts and pending decisions; a new session starts fresh.
+Acceptance freezes the earlier candidates within the window. The decision uses scores
+that complete in the meantime, without waiting. If an eligible candidate is still
+queued or in flight in the current speaker epoch, the decision applies the same restrictions
+as when another voice is present. This can hold an unnamed attend or uncued follow-up.
+Pending evidence supplies no basis for promotion.
+A speaker reset clears reusable history and outstanding scoring work. It retains settled
+per-turn verdicts until normal transcript retention expires. Session teardown clears the
+verdicts and pending decisions.
 Unattributed turns, enrolled owner or trusted turns when per-turn roles are on, and turns
 overlapping host-reported playback (including its 300 ms margin) never count.
 Nothing else satisfies this bar: neither `cue_min_attend`,

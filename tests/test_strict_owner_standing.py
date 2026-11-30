@@ -1,17 +1,19 @@
 """Synthetic PCM, scripted word timings and enrolled bindings for the #326 live path."""
 
+import threading
 import unittest
 from dataclasses import replace
 from unittest.mock import patch
 
 from test_conversation import SESSION, decided
 from test_edge_attribution import SPEECH, Timeline, Units
-from test_live_speaker_id import Harness, settings, tone, wait_for
+from test_live_speaker_id import ENTRIES, Harness, ScriptedEmbedder, settings, tone, wait_for
+from test_presence_identity import Bindings
 from test_request_outcomes import outcome
 from test_turn_merge import BoundShadow
 from test_unlabelled_voiceprint import DiagnosticEmbedder
 
-from rightyo.contracts import Addressing, Conversation, SpeakerPriority
+from rightyo.contracts import Addressing, Conversation, Dismissal, SpeakerPriority, WordAttribution
 from rightyo.live_audio import FRAME_BYTES, LiveConfig, LiveProcessor
 from rightyo.live_speaker_id import EnrolledRoles
 from rightyo.tool_events import SpeechEvents
@@ -196,6 +198,238 @@ class StrictOwnerStandingTests(unittest.TestCase):
         self.assertEqual(turn[0].text, "Read the chart now")
         self.assertEqual(turn[0].speaker_id, OWNER)
         self.assert_standing(self.publish(turn, dispatch=False), 0, 4, [], "no_strict_words")
+
+    def collapsed_named_restart(self, verb):
+        opening, last, _ = ("Jarvis " + verb).rsplit(" ", 2)
+        ((current, inferred, head),) = self.replay(
+            (
+                ((" " + opening, 0, 750), (" " + last, 790, 900)),
+                ((0, 770, 1),),
+            ),
+            (
+                ((" Jarvis " + verb, 20, 1000),),
+                ((3000, 4200, 1),),
+            ),
+            end_of_turn=lambda pcm: 1.0,
+            turn_complete_hold_ms=3000,
+            turn_collapse_restarts=True,
+            word_label_coverage=0.8,
+        )
+        self.assertEqual(current.text, "Jarvis " + verb)
+        self.assertIsNone(head)
+        self.assertTrue(inferred)
+        self.assertEqual(current.word_attribution, WordAttribution(5, 0, frozenset({OWNER})))
+        return current, inferred, head
+
+    def test_owner_vocative_fallback_after_full_restart_with_strict_replacement(self):
+        for verb in ("read the chart now", "stop the charts now"):
+            with self.subTest(verb=verb):
+                bindings = Bindings()
+                bindings.set(OWNER, "bound", "owner")
+                bindings.set(OTHER, "bound", "guest")
+                roles = EnrolledRoles(
+                    SpeakerPriority(owners=("owner",), stop_phrases=("Jarvis stop the charts now",))
+                )
+                roles.source = bindings
+                notes = []
+                self.start(
+                    Conversation(cue_when_others_ms=120000), roles=roles, dismissal=Dismissal()
+                )
+                self.events._report = notes.append
+                current, inferred, head = self.collapsed_named_restart(verb)
+                guest = replace(
+                    current,
+                    utterance_id="guest",
+                    start_ms=0,
+                    end_ms=1100,
+                    text="Please open the ledger",
+                    speaker_id=OTHER,
+                    word_attribution=WordAttribution(4, 0, frozenset({OTHER})),
+                )
+                self.events.transcript(guest, guest.end_ms)
+                self.events.decision(decided(guest, "attend"), guest.end_ms)
+                self.assertTrue(any(e["type"] == "request" for e in self.events.drain()))
+                witness = replace(
+                    guest,
+                    utterance_id="witness",
+                    speaker_id="Speaker C",
+                    start_ms=1200,
+                    end_ms=2300,
+                    word_attribution=WordAttribution(4, 0, frozenset({"Speaker C"})),
+                )
+                self.events.transcript(witness, witness.end_ms, expect_decision=False)
+                bindings.presence_scores[witness.speaker_id, witness.utterance_id] = True
+                current = replace(
+                    current, start_ms=current.start_ms + 2400, end_ms=current.end_ms + 2400
+                )
+                bindings.owner_turns.add((current.speaker_id, current.utterance_id))
+                self.events.transcript(
+                    current, current.end_ms, inferred=inferred, diarized_head=head
+                )
+                self.assertTrue(self.events._others_present_restrict(current))
+                self.assertEqual(
+                    self.events._authority_role(current.utterance_id, "owner"), "unknown"
+                )
+                self.events.decision(decided(current, "attend"), current.end_ms)
+                output = self.events.drain()
+                if verb.startswith("stop"):
+                    (dismiss,) = (e for e in output if e["type"] == "dismiss")
+                    self.assertEqual(dismiss["scope"], ["playback"])
+                    self.assertFalse(dismiss["withdrawn_request_ids"])
+                    self.assertFalse(any(e["type"] == "request" for e in output))
+                else:
+                    self.assertTrue(any(e["type"] == "request" for e in output), notes)
+                self.assertFalse(any(e["type"] == "override" for e in output))
+                self.assertIn("attention_passed reason=owner_vocative_fallback", notes)
+                self.assertIn(SESSION + ":guest", self.events._open)
+
+    def restart_with_voiceprint(self, vector, *, gate=None, with_head=False):
+        h = Harness(
+            ScriptedEmbedder(
+                [[1, 0, 0], [0, 1, 0]] + ([[1, 0, 0]] if gate is not None else []) + [vector],
+                gate=gate,
+            ),
+            config=settings(roles=True, single_turn_bind_threshold=0.7),
+            entries=ENTRIES[:2],
+        )
+        h.shadow.start()
+        self.addCleanup(h.shadow.close)
+        if gate is not None:
+            gate.set()
+            self.addCleanup(gate.set)
+        h.speak(1.5, OWNER)
+        wait_for(lambda: h.shadow.scored == 1)
+        current, inferred, head = self.collapsed_named_restart("read the chart now")
+        roles = EnrolledRoles(SpeakerPriority(owners=("owner",)))
+        roles.source = h.shadow
+        self.start(Conversation(cue_when_others_ms=120000), roles=roles)
+        self.events._report = h.lines.append
+        witness = replace(
+            current,
+            utterance_id="witness",
+            start_ms=1500,
+            end_ms=3000,
+            speaker_id=OTHER,
+            word_attribution=WordAttribution(5, 0, frozenset({OTHER})),
+        )
+        h.shadow.audio(tone(1.5))
+        h.shadow.turn(witness, spans=((1500, 3000),))
+        wait_for(lambda: h.shadow.scored == 2)
+        self.events.transcript(witness, witness.end_ms, expect_decision=False)
+        start = 3000
+        if gate is not None:
+            gate.clear()
+            blocker = replace(current, utterance_id="blocker", start_ms=3000, end_ms=4500)
+            h.shadow.audio(tone(1.5))
+            h.shadow.turn(blocker, spans=((3000, 4500),))
+            wait_for(lambda: h.embedder.calls == 3)
+            start = 4500
+        current = replace(current, start_ms=start, end_ms=start + 1500)
+        self.events.transcript(
+            current,
+            current.end_ms,
+            inferred=inferred,
+            diarized_head=len(current.text) if with_head else head,
+        )
+        h.shadow.audio(tone(1.5))
+        h.shadow.turn(current, spans=((current.start_ms, current.end_ms),), inferred=inferred)
+        return h, current
+
+    def test_queued_restart_score_can_admit_a_vocative(self):
+        gate = threading.Event()
+        h, current = self.restart_with_voiceprint([1, 0, 0], gate=gate)
+        check_started, decision_done = threading.Event(), threading.Event()
+        match = h.shadow.matches_owner_turn
+
+        def check(*args):
+            check_started.set()
+            return match(*args)
+
+        def decide():
+            self.events.decision(decided(current, "attend"), current.end_ms)
+            decision_done.set()
+
+        with patch.object(h.shadow, "matches_owner_turn", side_effect=check):
+            thread = threading.Thread(target=decide)
+            thread.start()
+            try:
+                self.assertTrue(check_started.wait(2))
+                decision_done.wait(0.1)
+            finally:
+                gate.set()
+                thread.join(3)
+        self.assertTrue(decision_done.is_set())
+        self.assertTrue(any(e["type"] == "request" for e in self.events.drain()), h.lines)
+        self.assertIn("attention_passed reason=owner_vocative_fallback", h.lines)
+
+    def test_available_head_passes_without_waiting_for_this_turns_score(self):
+        h, current = self.restart_with_voiceprint([1, 0, 0], gate=threading.Event(), with_head=True)
+        with patch.object(
+            h.shadow, "matches_owner_turn", wraps=h.shadow.matches_owner_turn
+        ) as check:
+            self.events.decision(decided(current, "attend"), current.end_ms)
+        check.assert_not_called()
+        self.assertEqual(h.shadow.scored, 2)
+        self.assertTrue(any(e["type"] == "request" for e in self.events.drain()), h.lines)
+        self.assertIn("attention_passed reason=owner_vocative", h.lines)
+
+    def test_uncertain_restart_keeps_one_vocative_verdict_after_timeout(self):
+        gate = threading.Event()
+        h, current = self.restart_with_voiceprint([1, 0, 0], gate=gate)
+
+        def report(line):
+            h.lines.append(line)
+            if line == "attention_blocked reason=head_unknown":
+                gate.set()
+                wait_for(lambda: h.shadow.scored == 4)
+
+        self.events._report = report
+        with patch("rightyo.live_speaker_id.ENTRY_CHECK_TIMEOUT_S", 0):
+            self.events.decision(decided(current, "uncertain"), current.end_ms)
+        self.assertEqual(h.shadow.scored, 4)
+        self.assertFalse(any(e["type"] == "request" for e in self.events.drain()), h.lines)
+        self.assertEqual(
+            [
+                line
+                for line in h.lines
+                if line.startswith(("attention_blocked", "attention_passed"))
+            ],
+            [
+                "attention_blocked reason=head_unknown",
+                "attention_blocked reason=others_present role_at=accept",
+            ],
+        )
+
+    def test_restart_vocative_refuses_an_owner_guest_score_tie(self):
+        h, current = self.restart_with_voiceprint([2**-0.5, 2**-0.5, 0])
+        wait_for(lambda: h.shadow.scored == 3)
+        self.assertEqual(h.shadow.binding(OWNER), ("bound", "owner"))
+        self.events.decision(decided(current, "attend"), current.end_ms)
+        self.assertFalse(any(e["type"] == "request" for e in self.events.drain()), h.lines)
+        self.assertIn("attention_blocked reason=head_unknown", h.lines)
+
+    def test_restart_vocative_requires_this_turns_owner_voice(self):
+        for owner, guest, allowed in (
+            (0.30, 0.95, False),
+            (0.61, 0.78, False),
+            (0.75, 0.66, False),
+            (0.95, 0.30, True),
+        ):
+            with self.subTest(owner=owner, guest=guest):
+                vector = [owner, guest, (1 - owner**2 - guest**2) ** 0.5]
+                h, current = self.restart_with_voiceprint(vector)
+                wait_for(lambda: h.shadow.scored == 3)
+                self.assertEqual(h.shadow.binding(OWNER), ("bound", "owner"))
+                self.assertEqual(h.fields(h.notes()[-1])["turn_score"], f"{owner:.3f}")
+                self.assertTrue(self.events._others_present_restrict(current))
+                self.events.decision(decided(current, "attend"), current.end_ms)
+                self.assertEqual(any(e["type"] == "request" for e in self.events.drain()), allowed)
+                self.assertIn(
+                    "attention_passed reason=owner_vocative_fallback"
+                    if allowed
+                    else "attention_blocked reason=head_unknown",
+                    h.lines,
+                )
 
     def test_spoken_answer_floor_with_a_mixed_opening_and_answer(self):
         for guest_policy, floor in ((True, 0.40), (False, 0.40), (False, None)):
