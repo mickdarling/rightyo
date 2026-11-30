@@ -650,6 +650,15 @@ def _release_pending(processor) -> None:
         release()
 
 
+def _input_stalled(processor, idle_since: float) -> None:
+    """Check the hold deadline using time since processing the last chunk ended."""
+    stalled = getattr(processor, "input_stalled", None)
+    if stalled is None:
+        _release_pending(processor)
+    else:
+        stalled(int((time.monotonic() - idle_since) * 1000))
+
+
 class PrototypeController:
     def __init__(
         self,
@@ -1612,12 +1621,14 @@ class PrototypeController:
                     self._capture = capture
                     self._attach_capture_mask(capture)
                     capture.start()
+                idle_since = time.monotonic()
                 while not stop.is_set():
                     pcm = capture.read(timeout=0.25)
                     if pcm:
                         self._feed(generation, processor, pcm, mode, shadow)
+                        idle_since = time.monotonic()
                     else:
-                        _release_pending(processor)
+                        _input_stalled(processor, idle_since)
             elif mode == "stdin":
                 capture = StdinPcmCapture(self.audio_input, report=self.report)
                 with self._lock:
@@ -1627,6 +1638,7 @@ class PrototypeController:
                     self._attach_capture_mask(capture)
                     capture.start()
                 accepted = True
+                idle_since = time.monotonic()
                 while accepted and not stop.is_set():
                     pcm = capture.read(timeout=0.25)
                     if pcm == b"":
@@ -1636,10 +1648,11 @@ class PrototypeController:
                         break
                     if pcm:
                         accepted = self._feed(generation, processor, pcm, mode, shadow)
+                        idle_since = time.monotonic()
                     else:
-                        # No audio arrived for a read timeout: stream time cannot reach
-                        # a held turn's merge deadline, so emit it rather than wait.
-                        _release_pending(processor)
+                        # A delivery gap can be temporary. Count the wait toward the
+                        # hold deadline until the next chunk advances stream time.
+                        _input_stalled(processor, idle_since)
                 if accepted and not stop.is_set():
                     if not capture.overrun:
                         processor.finish()

@@ -143,7 +143,8 @@ Unusable recognizer timestamps no longer end the session
   or extend the edge-inference slack, even when it touches that boundary.
   Merger boundaries also follow delayed results: one internal barrier token on each
   queued window settles the merger after that window and before the next one. Repeated
-  barriers at the same queue position coalesce (privacy settlement subsumes a flush),
+  barriers at the same queue position coalesce (privacy settlement supersedes a flush,
+  a flush supersedes a stall, and the latest stall replaces the previous stall),
   so they add no queue slots and cannot grow without bound. They add no host wire keys.
   The merger-event audit is:
   - Privacy start/end: transitions observed on the received-frame clock carry a privacy
@@ -155,8 +156,10 @@ Unusable recognizer timestamps no longer end the session
     publisher/runner/identifier permission revocation remains immediate. Diarizer
     renewal does not flush the merger; its existing stale-label watermark still
     removes old label evidence when delayed text is eventually emitted.
-  - Input stall / `release_pending`: carry a flush after the queued prefix, even when
-    its recovery has not finished. Later text cannot join across that stall.
+  - An input stall is carried after any queued results, even below the hard cap. Those
+    results can join before the stall checks the remaining hold. Elapsed input wait
+    can expire the hold, and gap observations use received stream time.
+    Explicit `release_pending` calls still carry an immediate flush after that prefix.
   - Meeting/media toggles: neither touches the merger or flushes it; no merger event
     is added. Their existing downstream policy checks remain immediate.
   - Normal EOF: drain ordered results and their barriers, then flush. Stop/error:

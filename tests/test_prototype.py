@@ -12,11 +12,12 @@ import unittest
 import wave
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from rightyo.contracts import Turn
+from rightyo.contracts import SpeakerPriority, Turn
 from rightyo.credentials import CredentialError
-from rightyo.live_audio import LiveAudioError
+from rightyo.live_audio import LiveAudioError, LiveProcessor
 from rightyo.memory import MemorySessionLimitError
 from rightyo.prototype import (
     PrototypeConfig,
@@ -25,7 +26,13 @@ from rightyo.prototype import (
     PrototypeServer,
 )
 from rightyo.providers import MockProvider, ProviderError
+from rightyo.smart_turn import EndOfTurn
 from rightyo.tool_events import SpeechEvents
+
+if __package__:
+    from .test_live_audio import SILENCE, VOICE, FakeDiarizer, document
+else:
+    from test_live_audio import SILENCE, VOICE, FakeDiarizer, document
 
 THREE_HOURS_MS = 3 * 60 * 60 * 1000
 
@@ -192,6 +199,140 @@ class ControllerTests(unittest.TestCase):
         self.processor.assert_not_called()
         self.capture.assert_not_called()
         self.hosted.assert_not_called()
+
+    def run_input_gap(self, mode="stdin", *, verdict=None, boundary=None):
+        voice, silence = VOICE * 10, SILENCE * 10
+        first = [voice] * 60  # The production 12 s max-utterance cut.
+        first_end = 12000
+        if verdict == "wait":
+            first[50:55] = [silence] * 5  # WAIT, then voicing again up to the cut.
+        elif verdict == "complete":
+            first = [voice] * 55 + [silence] * 5
+            first_end = 11000  # The last 1 s is the EOT silence before ASR.
+        first_text = "Rightyo, check the first item."
+        second_text = "Rightyo, check the second item."
+        if boundary == "budget":
+            rest = [silence] * 5  # Exact audio budget ends at 13 s.
+        elif boundary:
+            rest = [b""]  # EOF or a drained capture queue after an overrun.
+        else:
+            rest = [SILENCE * 7 + VOICE * 3, voice] + [silence] * 18
+            if mode == "stdin":
+                rest.append(b"")
+        polls, poll_ms = (13, 250) if boundary == "stall" else (3, 100)
+        script = iter([*first, *([None] * polls), *rest])
+        elapsed_ms = 0
+        at_resume = []
+        script_complete = threading.Event()
+
+        class ScriptedCapture(FakeCapture):
+            overrun = boundary == "overrun"
+            dropped_bytes = 6400 if overrun else 0
+            discarded_tail_bytes = 0
+
+            def __init__(self, helper, **_options):
+                super().__init__(helper)
+
+            def read(self, timeout):
+                nonlocal elapsed_ms
+                try:
+                    pcm = next(script)
+                except StopIteration:
+                    script_complete.set()
+                    return super().read(timeout)
+                if pcm is None:
+                    elapsed_ms += poll_ms
+                elif elapsed_ms and not at_resume:
+                    at_resume.append(deliver_turn.call_count)
+                return pcm
+
+            def stop(self):
+                super().stop()
+                script_complete.set()
+
+        reports = []
+        eot = MagicMock()
+        eot.score.side_effect = [0.9 if verdict == "complete" else 0.1, 0.1]
+        asset = self.config.whisper_model
+        controller = PrototypeController(
+            replace(
+                self.config,
+                speakers=SpeakerPriority(owners=("Speaker A",)),
+                turn_merge_gap_ms=3000,
+                turn_owner_pause_ms=2500,
+                turn_complete_hold_ms=3000,
+                end_of_turn=None if verdict is None else EndOfTurn(asset, asset, 0.7, 1000),
+                session_budget_seconds=13 if boundary == "budget" else None,
+            ),
+            processor_factory=lambda config, emit: LiveProcessor(config, emit),
+            capture_factory=ScriptedCapture,
+            audio_input=object(),
+            audio_provenance="causal-replay",
+            event_publisher=SpeechEvents(),
+            provider_factory=self.hosted,
+            end_of_turn_factory=lambda *a, **kw: eot,
+            report=reports.append,
+        )
+        self.addCleanup(controller.close)
+        deliver_turn = MagicMock(wraps=controller._turn)
+        with (
+            patch.object(controller, "_turn", deliver_turn),
+            patch("rightyo.prototype.StdinPcmCapture", ScriptedCapture),
+            patch("rightyo.prototype.time", SimpleNamespace(monotonic=lambda: elapsed_ms / 1000)),
+            patch("rightyo.live_audio._Diarizer", FakeDiarizer),
+            patch(
+                "rightyo.live_audio._transcribe",
+                side_effect=[document(0, first_end, first_text), document(150, 350, second_text)],
+            ),
+        ):
+            controller.start({"mode": mode, "use_jev": True})
+            self.assertTrue(script_complete.wait(3))
+            if mode == "stdin" and boundary != "budget":
+                await_condition(lambda: controller.snapshot(heartbeat=False)["phase"] == "complete")
+            elif mode == "microphone":
+                await_condition(lambda: controller._pending == 0)
+            turns = [call.args[-1].text for call in deliver_turn.call_args_list]
+            events = controller.drain_events()
+            controller.close()
+        if verdict is not None:
+            self.assertTrue(any(f"outcome={verdict}" in line for line in reports), reports)
+        stall_reports = [line for line in reports if "reason=input_stall" in line]
+        if boundary == "stall":
+            self.assertEqual(at_resume, [1])
+            self.assertEqual(turns, [first_text])
+            self.assertEqual(
+                stall_reports,
+                ["turn_hold released reason=input_stall stalled_ms=3000 hold_ms=3000"],
+            )
+            return
+        self.assertEqual(stall_reports, [])
+        if boundary:
+            self.assertEqual(at_resume, [0])
+            self.assertEqual(turns, [first_text])
+        else:
+            requests = [event for event in events if event["type"] == "request"]
+            self.assertEqual((turns, len(requests)), ([f"{first_text} {second_text}"], 1))
+            self.assertEqual(requests[0]["turn"]["text"], turns[0])
+
+    def test_stdin_brief_gap_joins_owner_at_utterance_cap_into_one_request(self):
+        self.run_input_gap()
+
+    def test_stdin_brief_gap_joins_owner_after_wait_verdict(self):
+        self.run_input_gap(verdict="wait")
+
+    def test_stdin_brief_gap_joins_complete_held_owner(self):
+        self.run_input_gap(verdict="complete")
+
+    def test_microphone_brief_gap_joins_owner_at_utterance_cap(self):
+        self.run_input_gap(mode="microphone")
+
+    def test_stdin_sustained_input_stall_releases_before_eof(self):
+        self.run_input_gap(boundary="stall")
+
+    def test_stdin_brief_gap_then_boundary_releases_immediately(self):
+        for boundary in ("eof", "overrun", "budget"):
+            with self.subTest(boundary=boundary):
+                self.run_input_gap(boundary=boundary)
 
     def test_invalid_settings_fail_before_any_capture_or_provider_work(self):
         for options in (
@@ -582,8 +723,10 @@ class ControllerTests(unittest.TestCase):
                 # Idle is published just before the audio thread exits; the next
                 # subcase must wait until start's old-runtime guard can pass too.
                 await_condition(
-                    lambda: self.controller.snapshot(heartbeat=False)["phase"] == "idle"
-                    and not self.controller._audio_thread.is_alive()
+                    lambda: (
+                        self.controller.snapshot(heartbeat=False)["phase"] == "idle"
+                        and not self.controller._audio_thread.is_alive()
+                    )
                 )
                 self.assertEqual(self.controller.snapshot()["turns"], [])
 
