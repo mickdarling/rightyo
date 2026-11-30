@@ -1358,6 +1358,13 @@ class WhisperCppTranscriber:
         return window.units
 
 
+@dataclass(frozen=True)
+class _InputStall:
+    stalled_ms: int
+    now_ms: int  # Received stream time plus the input wait, used only for merger expiry.
+    open_since_ms: int | None
+
+
 @dataclass
 class _FinalizedWindow:
     pcm: bytearray
@@ -1379,9 +1386,9 @@ class _FinalizedWindow:
     last_number: int = 0
     private_loss: bool = False
     # Ordered after this result, even if recovery has not resolved it yet. Adjacent
-    # barriers have no intervening text, so the stronger privacy settlement subsumes
-    # a plain flush. One token per bounded window; no separate growing event queue.
-    barrier_after: str | None = None
+    # barriers have no intervening text. Privacy settlement subsumes an explicit flush,
+    # which subsumes a stall. One token per bounded window.
+    barrier_after: str | _InputStall | None = None
     discarded: bool = False
     private_cleared_through: int = 0
     # Exit evidence only. A natural end and an unclipped onset are both required.
@@ -1830,6 +1837,15 @@ class LiveProcessor:
             owner=config.turn_owner,
             owner_pause_ms=config.turn_owner_pause_ms,
         )
+        # A dead source can leave an utterance open indefinitely. Bound that wait by
+        # the longest configured hold, measured from the last input.
+        self._input_stall_cap_ms = max(
+            config.turn_merge_gap_ms,
+            config.reply_wait_ms,
+            config.tail_join_ms,
+            config.turn_complete_hold_ms,
+            config.turn_owner_pause_ms,
+        )
 
     @property
     def received_ms(self) -> int:
@@ -2231,11 +2247,11 @@ class LiveProcessor:
         self._end_of_turn_asked = self._complete = False
         self._queue_merger_barrier("privacy")
 
-    def _queue_merger_barrier(self, kind: str) -> None:
+    def _queue_merger_barrier(self, kind: str | _InputStall) -> None:
         """Audio-owner event, ordered after all finalized results heard before it.
 
-        A held result can be absent from the merger for the whole privacy interval
-        or input stall. Carry its boundary with it instead of settling an empty merger.
+        Carry the boundary with delayed recognition so that it also settles any turn
+        those results leave held.
         Host callbacks stay outside the lifecycle lock.
         """
         with self._recovery_lock:
@@ -2243,13 +2259,20 @@ class LiveProcessor:
                 return
             if self._waiting:
                 tail = self._waiting[-1]
-                if tail.barrier_after != "privacy":
+                if (
+                    kind == "privacy"
+                    or tail.barrier_after is None
+                    or (kind == "flush" and tail.barrier_after != "privacy")
+                ):
                     tail.barrier_after = kind
                 return
         self._apply_merger_barrier(kind)
 
-    def _apply_merger_barrier(self, kind: str | None) -> None:
+    def _apply_merger_barrier(self, kind: str | _InputStall | None) -> None:
         if kind is None or self.closed:
+            return
+        if isinstance(kind, _InputStall):
+            self._release_stalled_turn(kind)
             return
         if kind == "flush":
             self._merger.flush()
@@ -2425,7 +2448,7 @@ class LiveProcessor:
             self._merger.due(self._received_ms, self._utterance_start if self._utterance else None)
 
     def release_pending(self) -> None:
-        """Emit a turn held for a possible continuation now, for example when input stalls."""
+        """Flush a held turn at an explicit input boundary such as overrun or budget."""
         if self.closed or self.failed:
             return
         try:
@@ -2435,6 +2458,45 @@ class LiveProcessor:
             self.failed = True
             self.close()
             raise
+
+    def input_stalled(self, stalled_ms: int) -> None:
+        """Check the held turn after waiting `stalled_ms` for audio, without advancing PCM."""
+        if self.closed or self.failed:
+            return
+        try:
+            self._drain_results()
+            stall = _InputStall(
+                stalled_ms,
+                self._received_ms + stalled_ms,
+                self._utterance_start if self._utterance else None,
+            )
+            if self._input_stall_cap_ms and stalled_ms >= self._input_stall_cap_ms:
+                self._queue_merger_barrier(stall)
+            elif not self._waiting:
+                # As on each audio frame, a delayed result may itself be a continuation.
+                self._apply_merger_barrier(stall)
+        except Exception:
+            self.failed = True
+            self.close()
+            raise
+
+    def _release_stalled_turn(self, stall: _InputStall) -> None:
+        spans = self._merger.held_spans()
+        if not spans:
+            return
+        hold_ms = self._merger.hold_ms
+        emitted = self._counter
+        self._merger.due(stall.now_ms, stall.open_since_ms)
+        if self._merger.holding and stall.stalled_ms >= self._input_stall_cap_ms:
+            # The input can die mid-utterance. Flush the held turn and leave the
+            # unfinished audio for the normal input, EOF or cancellation path.
+            self._merger.flush()
+        if self._counter != emitted:
+            self._diagnostic(
+                "turn_hold released reason=input_stall"
+                f" stalled_ms={stall.stalled_ms} hold_ms={hold_ms}",
+                span=spans[0],
+            )
 
     def _ask_end_of_turn(self) -> bool:
         """Whether the end-of-turn model judges the current pause the end of the turn."""

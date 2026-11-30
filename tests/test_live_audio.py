@@ -122,6 +122,118 @@ class LiveProcessorTests(unittest.TestCase):
         self.assertEqual(len(self.transcribe.call_args.args[1]), 12000 * 32)
         self.assertLessEqual(self.processor.buffered_audio_bytes, 12000 * 32)
 
+    def hold_at_utterance_cap(self, **settings):
+        self.reports, self.gaps = [], []
+        config = replace(
+            self.config,
+            turn_merge_gap_ms=3000,
+            reply_wait_ms=1200,
+            report=self.reports.append,
+            on_post_turn_gap=lambda _, gap: self.gaps.append(gap),
+            **settings,
+        )
+        self.processor = LiveProcessor(config, self.turns.append)
+        self.addCleanup(self.processor.close)
+        self.transcribe.return_value = document(0, 11800, " Rightyo, check the first item.")
+        self.feed(VOICE, 600)
+        self.assertEqual(self.processor.received_ms, 12000)
+        self.assertEqual(self.turns, [])
+
+    def input_stalled(self, *durations_ms):
+        # Exercise the old timeout action when running this regression against the baseline.
+        stall = getattr(self.processor, "input_stalled", None)
+        for duration in durations_ms:
+            if stall is None:
+                self.processor.release_pending()
+            else:
+                stall(duration)
+
+    def test_input_stall_releases_once_after_remaining_hold(self):
+        self.hold_at_utterance_cap()
+        # The first poll at or after 11800 + 3000 - 12000 = 2800 ms.
+        self.input_stalled(*range(100, 2800, 250))
+        self.assertEqual(self.turns, [])
+        self.assertEqual(self.reports, [])
+        self.input_stalled(2850, 3100)
+        self.assertEqual(len(self.turns), 1)
+        self.assertTrue(self.gaps[0]["observed"])
+        self.assertEqual(
+            self.reports, ["turn_hold released reason=input_stall stalled_ms=2850 hold_ms=3000"]
+        )
+        self.assertEqual(self.processor.received_ms, 12000)
+
+    def test_input_stall_hard_cap_leaves_open_utterance_unfinalized(self):
+        self.hold_at_utterance_cap()
+        self.feed(VOICE, 1)
+        # The virtual clock has passed the deadline, but the continuation is open.
+        self.input_stalled(250, 2900)
+        self.assertEqual(self.turns, [])
+        self.input_stalled(3000, 3250)
+        self.assertEqual(len(self.turns), 1)
+        self.assertEqual(self.gaps, [])
+        self.transcribe.assert_called_once()
+        self.assertEqual(len(self.reports), 1)
+        self.transcribe.return_value = document(0, 20, " Continue.")
+        self.processor.finish()
+        self.assertEqual(
+            [turn.text for turn in self.turns], ["Rightyo, check the first item.", "Continue."]
+        )
+
+    def test_brief_input_stall_then_different_speaker_observes_gap(self):
+        self.hold_at_utterance_cap()
+        self.processor._diarizer.segments = lambda: [
+            {"start_ms": 0, "end_ms": 12140, "speaker": 1},
+            {"start_ms": 12140, "end_ms": 12500, "speaker": 2},
+        ]
+        self.input_stalled(100, 200, 300)
+        self.transcribe.return_value = document(150, 350, " Speaker B continues.")
+        self.feed(SILENCE, 7)
+        self.feed(VOICE, 10)
+        self.feed(SILENCE, 72)
+        self.assertEqual([turn.speaker_id for turn in self.turns], ["Speaker A"])
+        self.assertEqual([gap["observed"] for gap in self.gaps], [True])
+        self.assertEqual(self.gaps[0]["following"], "different_speaker")
+        self.processor.finish()
+        self.assertEqual([turn.speaker_id for turn in self.turns], ["Speaker A", "Speaker B"])
+        self.assertEqual(self.reports, [])
+
+    def test_brief_input_stall_then_privacy_end_settles_held_turn(self):
+        for private in (False, True):
+            with self.subTest(private=private):
+                self.turns.clear()
+                self.hold_at_utterance_cap(private=lambda *_: private)
+                self.input_stalled(250)
+                self.assertEqual(self.turns, [])
+                self.processor._settle_held_at_privacy_end()
+                self.assertEqual(len(self.turns), 0 if private else 1)
+                self.assertEqual(self.reports, [])
+                self.processor.finish()
+                self.assertEqual(len(self.turns), 0 if private else 1)
+
+    def test_input_stall_diagnostic_is_withheld_for_private_turn(self):
+        self.hold_at_utterance_cap(private=lambda *_: True)
+        self.input_stalled(250)
+        self.assertEqual(self.turns, [])
+        self.input_stalled(3000)
+        self.assertEqual(len(self.turns), 1)
+        self.assertEqual(self.reports, [])
+
+    def test_brief_input_stall_preserves_delayed_recognition_continuation(self):
+        # Keep the first finalized window queued as if it were behind an ASR retry.
+        original = LiveProcessor._drain_results
+        with patch.object(LiveProcessor, "_drain_results"):
+            self.hold_at_utterance_cap()
+            self.input_stalled(100, 200, 300)
+        original(self.processor)
+        self.transcribe.return_value = document(150, 350, " Continue.")
+        self.feed(SILENCE, 7)
+        self.feed(VOICE, 11)
+        self.processor.finish()
+        self.assertEqual(
+            [turn.text for turn in self.turns], ["Rightyo, check the first item. Continue."]
+        )
+        self.assertEqual(self.reports, [])
+
     def test_arbitrary_pcm_boundaries_reassemble_without_loss(self):
         self.processor.push_pcm16(VOICE[:10])
         self.assertEqual(self.processor.received_ms, 0)

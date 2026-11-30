@@ -100,11 +100,11 @@ who spoke next, within the time it was held. A request-shaped fragment is held f
 least `reply_wait_ms`, even when it could not be joined (no speaker label, overlap) or
 merging is off; joining still only happens within `gap_ms`. With the defaults the merge
 hold (2,000 ms) is already longer than the reply wait (1,200 ms), so observing the gap
-adds no latency. A fragment released early (end of input, a stalled source, a
-suppressed utterance) has no observed gap; one released because a stop phrase followed
+adds no latency. An early flush (end of input, an input stall hard cap, a suppressed
+utterance) supplies no new gap observation. A turn released because a stop phrase followed
 it is observed, with the stop phrase as the following speech. Cancellation discards the
-held fragment rather than releasing it. Speech the caller detected after the held
-fragment (`heard`) counts even when recognition produced no text from it: the gap then
+held fragment. Speech the caller detected after the held fragment (`heard`) counts
+even when recognition produced no text from it: the gap then
 ends there and the next speaker is `unattributed`, never a quiet gap.
 """
 
@@ -193,10 +193,11 @@ def join_restart(held: str, continuation: str) -> str:
 class TurnMerger:
     """Single-owner, synchronous; the caller supplies the stream clock.
 
-    `offer` takes each finalized fragment in time order. `due` is called as stream time
-    advances and releases the held fragment once no continuation can still arrive.
-    `flush` releases it at once (end of input, a stalled source); `discard` drops it
-    (cancellation). A joined turn never spans more than `max_span_ms`. With `tail_join_ms`
+    `offer` takes each finalized fragment in time order. `due` releases the held fragment
+    when the hold expires without an open continuation. In live input the caller can
+    add the time spent waiting for PCM when checking expiry. `flush` releases the held
+    fragment at once (for example at EOF), and `discard` drops it on cancellation.
+    A joined turn never spans more than `max_span_ms`. With `tail_join_ms`
     above 0, an unattributed tail joins the held labelled fragment (see the module notes),
     and a labelled fragment is held at least that long so its tail can arrive.
     """
@@ -275,6 +276,11 @@ class TurnMerger:
     @property
     def holding(self) -> bool:
         return self._held is not None
+
+    @property
+    def hold_ms(self) -> int:
+        """The active hold past the last word, or zero when there is no held turn."""
+        return self._hold_ms if self.holding else 0
 
     def _joinable(self, fragment: dict[str, Any]) -> bool:
         return fragment["speaker"] is not None and not fragment["overlap"]

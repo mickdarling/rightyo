@@ -155,8 +155,10 @@ Unusable recognizer timestamps no longer end the session
     publisher/runner/identifier permission revocation remains immediate. Diarizer
     renewal does not flush the merger; its existing stale-label watermark still
     removes old label evidence when delayed text is eventually emitted.
-  - Input stall / `release_pending`: carry a flush after the queued prefix, even when
-    its recovery has not finished. Later text cannot join across that stall.
+  - Once earlier recognition results have settled, an input stall checks the remaining
+    hold using elapsed time waiting for audio. At the hard cap, carry the stall boundary
+    after any queued results.
+    Explicit `release_pending` calls still carry an immediate flush after that prefix.
   - Meeting/media toggles: neither touches the merger or flushes it; no merger event
     is added. Their existing downstream policy checks remain immediate.
   - Normal EOF: drain ordered results and their barriers, then flush. Stop/error:
