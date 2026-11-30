@@ -63,21 +63,28 @@ trails the audio and the recognizer's word timestamps run slightly past it, so a
 sentence's last word ("bit.", "you.") often arrives as a separate unlabelled turn that
 can't be joined. With this set, an unlabelled word takes the utterance's only labelled
 speaker when it overlaps no one and either touches only that speaker's timeline segments
-or, touching none, lies within that many milliseconds of one. Inferred labels carry the
-same `diarization-timeline` provenance as observed ones. The risk: a second speaker's
-first word inside that slack, before the diarizer segments them, is labelled as the
-first speaker. For that reason it is refused together with configured speaker roles
+or, touching none, lies within that many milliseconds of one. A single zero-length word
+at the start or end of an uninterrupted public run can also use the distance to its
+adjacent, already labelled ASR unit. A point heard in privacy or before the diarizer's
+renewal cutoff keeps its original attribution and grouping and cannot take a label via
+a tail or wake join. A speaker segment within the slack can block a conflicting label
+even just outside the ASR window or when no other word has a label. An eligible
+backchannel can still bridge and is emitted separately. A standalone stop or dismissal
+keeps its own turn.
+Inferred labels carry the same `diarization-timeline` provenance as observed ones. A
+second speaker's first word inside that slack can take the first speaker's label
+before the diarizer segments the second speaker. Edge attribution is refused with configured speaker roles
 (`owner`, `trusted`, `owner_only`) that name session labels, unless roles come from
 [live speaker identification](tool-api.md#roles-from-live-speaker-identification), which
 withholds owner authority from any turn with inferred words. It never applies to
 utterance-level diarizers.
 Keep the slack small (a few hundred milliseconds). The same object's `tail_join_ms`
 (default 0, off; 0 to 2,000) turns on tail join
-([#129](https://github.com/mickdarling/rightyo/issues/129)), also an inference. Edge
-attribution only reaches words near the speaker's timeline segment, so a longer trailing
-piece can still arrive unlabelled and become a second turn, with a second request and
-acknowledgement. With this set, an unlabelled, non-overlapping turn that starts within
-that many milliseconds of a held labelled turn's end is joined into it and takes its
+([#129](https://github.com/mickdarling/rightyo/issues/129)), also an inference. A trailing
+piece beyond the reach of edge attribution can arrive unlabelled and become a second
+turn, with a second request and acknowledgement. With this set, an unlabelled,
+non-overlapping turn that starts within that many milliseconds of a held labelled
+turn's end is joined into it and takes its
 speaker and provenance (see [joined turns](tool-api.md#joined-turns)). With merging off,
 a labelled turn is held for at least that long. It carries the same risk as edge
 attribution, a second speaker's short reply inside the window becoming the first

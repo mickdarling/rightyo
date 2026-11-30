@@ -33,8 +33,9 @@ import wave
 import weakref
 from collections import deque
 from dataclasses import dataclass, replace
+from itertools import groupby
 from pathlib import Path
-from typing import Any, Callable, NamedTuple
+from typing import Any, Callable, Iterator, NamedTuple
 
 from .addressedness import reply_wait
 from .contracts import PROVENANCE, Turn, WordAttribution, identifier, utterance_scoped_speaker
@@ -203,6 +204,10 @@ class LiveConfig:
     # slightly past the segment, or the word has zero length) takes the utterance's only
     # labelled speaker when the word overlaps no one and either touches only that
     # speaker's segments or, touching none, lies within this many milliseconds of one.
+    # For a single zero-length word at a public run's edge, the adjacent labelled unit
+    # can also supply that distance. Nearby competing evidence blocks a conflicting
+    # label. Private points and points before a renewal cutoff remain unlabelled.
+    # Backchannels can still bridge separately. Grouping preserves standalone breaks.
     # A second speaker's first word in that slack would be mislabelled, so session-label
     # roles refuse it (see `PrototypeController.start`); live identification roles allow
     # it but withhold owner authority from such a turn (`on_inferred`, #137). Only for
@@ -220,9 +225,9 @@ class LiveConfig:
     word_label_coverage: float = 0.0
     # Tail join (opt-in, 0 = off; #129). Also an inference: an unlabelled, non-overlapping
     # turn starting within this many milliseconds of a held labelled turn's end joins it
-    # and takes its speaker (see `TurnMerger`). Edge attribution only reaches words near
-    # the speaker's timeline segment; this catches the rest of a trailing piece. Refused
-    # with session-label roles, and reported through `on_inferred`, like edge attribution.
+    # and takes its speaker (see `TurnMerger`). This can catch a trailing piece beyond the
+    # reach of edge attribution. Refused with session-label roles, and reported through
+    # `on_inferred`, like edge attribution.
     tail_join_ms: int = 0
     # One thought split into several turns (#216; see `TurnMerger`). Hold a turn the
     # end-of-turn model called complete this long after its last word for the same
@@ -752,49 +757,142 @@ def _attribute(
     return "Speaker " + _speaker_label(next(iter(speakers))), overlap
 
 
+def _attribution_groups(attributed: list[list[Any]]) -> Iterator[list[int]]:
+    """Group consecutive units by speaker and overlap, as for publication."""
+
+    def key(index: int) -> tuple[str | None, bool]:
+        speaker, overlap = attributed[index][3:]
+        return speaker, overlap
+
+    for _, indices in groupby(range(len(attributed)), key=key):
+        yield list(indices)
+
+
 def _attribute_edges(
     attributed: list[list[Any]],
     timeline: list[dict[str, Any]],
     gap_ms: int,
     *,
-    blockers: list[dict[str, Any]] | None = None,
-) -> set[int]:
+    blockers: list[dict[str, Any]],
+    outside_blockers: tuple[tuple[int, int], ...],
+    no_infer: set[int],
+    public: bool = True,
+    breaks_turn: Callable[[str], bool] | None = None,
+) -> tuple[set[int], dict[int, set[str]]]:
     """Give unlabelled edge words the utterance's only labelled speaker, in place.
 
-    Returns the indices of the entries it labelled: their labels are inferred (#137).
+    Returns indices of inferred labels (#137) and the speakers near the remaining
+    points so the merger can compare them with the label it would give the point.
 
     Each entry is `[unit, start, end, speaker, overlap]`. Only when the utterance has
     exactly one labelled speaker; only for a word that overlaps no one and either touches
     segments of that speaker alone, or touches no segment and lies within `gap_ms` of one
     of that speaker's segments (timestamps running just past the segment's edge).
-    `blockers` can retain touching evidence across a run's loss boundary solely to
-    refuse a label; it cannot supply positive evidence or extend the inference slack.
+    A public run's single zero-length edge word can also borrow the only label from its
+    adjacent, already labelled unit within `gap_ms`. For these edge words, also refuse
+    inference when another speaker is within the slack or when grouping would hide a
+    turn break. `blockers` includes evidence outside the run solely to refuse a label.
     """
     inferred: set[int] = set()
+    point_speakers: dict[int, set[str]] = {}
     labels = {entry[3] for entry in attributed if entry[3] is not None}
-    if len(labels) != 1:
-        return inferred
-    label = next(iter(labels))
+    label = next(iter(labels)) if len(labels) == 1 else None
     own = [
         (segment["start_ms"], segment["end_ms"])
         for segment in timeline
         if "Speaker " + _speaker_label(segment["speaker"]) == label
     ]
+    blocking = [
+        (segment["start_ms"], segment["end_ms"], "Speaker " + _speaker_label(segment["speaker"]))
+        for segment in blockers
+    ]
+    blocking.extend(
+        (time, time, "Speaker " + _speaker_label(speaker)) for time, speaker in outside_blockers
+    )
+    # Only the strict or coverage pass can supply the adjacent word's label.
+    original_labels = [entry[3] for entry in attributed]
+    candidates = []
     for index, entry in enumerate(attributed):
-        _, start, end, speaker, overlap = entry
-        if speaker is not None or overlap:
+        unit, start, end, speaker, overlap = entry
+        if speaker is not None or overlap or index in no_infer:
             continue
-        touching = {
-            "Speaker " + _speaker_label(segment["speaker"])
-            for segment in (timeline if blockers is None else blockers)
-            if segment["start_ms"] <= end and segment["end_ms"] >= start
-        }
+        words = _word_count(unit["text"]) if start == end else 0
+        if words:
+            nearby = {
+                other
+                for left, right, other in blocking
+                if left <= end + gap_ms and right >= start - gap_ms
+            }
+            if nearby:
+                point_speakers[index] = nearby
+                if nearby != {label}:
+                    continue
+        if label is None:
+            continue
+        edge = words > 0 and index in (0, len(attributed) - 1)
+        near_word = False
+        if edge and public and words == 1 and len(attributed) > 1:
+            neighbor = 1 if index == 0 else index - 1
+            _, left, right, _, _ = attributed[neighbor]
+            near_word = (
+                original_labels[neighbor] == label and max(start - right, left - end, 0) <= gap_ms
+            )
+        touching = {other for left, right, other in blocking if left <= end and right >= start}
         supported = any(seg_start <= end and seg_end >= start for seg_start, seg_end in own)
         near = any(max(start - seg_end, seg_start - end, 0) <= gap_ms for seg_start, seg_end in own)
-        if (touching == {label} and supported) or (not touching and near):
-            entry[3] = label
-            inferred.add(index)
-    return inferred
+        if near_word or (touching == {label} and supported) or (not touching and near):
+            if edge and breaks_turn is not None:
+                candidates.append(index)
+            else:
+                entry[3] = label
+                inferred.add(index)
+
+    def turn_break_groups() -> set[tuple[int, int]]:
+        breaks = set()
+        for indices in _attribution_groups(attributed):
+            text = "".join(attributed[i][0]["text"] for i in indices).strip()
+            if text and breaks_turn(text):
+                breaks.add((indices[0], indices[-1]))
+        return breaks
+
+    # The legacy assignments (including spaces and punctuation) are already in place.
+    # Preserve any standalone break the real grouping would lose with the edge labelled.
+    if candidates:
+        before = turn_break_groups()
+        for index in candidates:
+            attributed[index][3] = label
+            after = turn_break_groups()
+            if before - after:
+                attributed[index][3] = None
+            else:
+                inferred.add(index)
+                before = after
+    return inferred, point_speakers
+
+
+def _window_timeline(
+    timeline: list[dict[str, Any]],
+    start: int,
+    end: int,
+    slack: int,
+) -> tuple[list[dict[str, Any]], tuple[tuple[int, int], ...]]:
+    """Keep the ASR window's timeline and the nearest outside endpoints for vetoes."""
+    segments = []
+    before: dict[int, int] = {}
+    after: dict[int, int] = {}
+    for segment in timeline:
+        left, right, speaker = segment["start_ms"], segment["end_ms"], segment["speaker"]
+        if left <= end and right >= start:
+            segments.append(dict(segment))
+        elif start - slack <= right < start:
+            before[speaker] = max(before.get(speaker, right), right)
+        elif end < left <= end + slack:
+            after[speaker] = min(after.get(speaker, left), left)
+    # Distance from a word inside the window is monotone on each side. One nearby
+    # speaker can agree or disagree with a label. Two distinct speakers always veto.
+    nearest_before = sorted(((time, speaker) for speaker, time in before.items()), reverse=True)[:2]
+    nearest_after = sorted((time, speaker) for speaker, time in after.items())[:2]
+    return segments, tuple(nearest_before + nearest_after)
 
 
 def _labelled_spans(
@@ -1395,6 +1493,8 @@ class _FinalizedWindow:
     exit_voice_span: tuple[int, int] | None = None  # window-relative milliseconds
     vad_mask: bytes | None = None  # one label per ms, at the worker's native resolution
     vad_block_ms: int = 0
+    # At most four integer pairs, covered by the fixed base-entry charge in held_bytes.
+    outside_blockers: tuple[tuple[int, int], ...] = ()
 
     def release(self) -> None:
         """Discard owned PCM/text evidence; safe to repeat during shutdown."""
@@ -1410,6 +1510,7 @@ class _FinalizedWindow:
         self.units = []
         self.window = None
         self.timeline = []
+        self.outside_blockers = ()
         self.exit_voice_span = None
         self.vad_mask = None
         # A released barrier has no recognizer metadata left to coalesce into.
@@ -2629,29 +2730,31 @@ class LiveProcessor:
                 return
             pcm = bytearray(self._utterance)
             exit_span = self._exit_voice_span(natural_end)
+            duration = len(pcm) // BYTES_PER_MS
+            provenance = getattr(self._diarizer, "speaker_provenance", "diarization-timeline")
+            slack = self.config.edge_attribution_ms if provenance == "diarization-timeline" else 0
+            segments, outside_blockers = _window_timeline(
+                timeline, offset, offset + duration, slack
+            )
             packet = _FinalizedWindow(
                 pcm,
                 offset,
                 self._received_ms,
                 self._voice_start,
                 self._utterances,
-                [
-                    dict(segment)
-                    for segment in timeline
-                    if segment["start_ms"] <= offset + len(pcm) // BYTES_PER_MS
-                    and segment["end_ms"] >= offset
-                ],
-                getattr(self._diarizer, "speaker_provenance", "diarization-timeline"),
+                segments,
+                provenance,
                 complete,
                 [],
                 None,
                 before,
-                len(pcm) // BYTES_PER_MS,
+                duration,
                 bool(timeline),
                 exit_voice_span=exit_span,
                 vad_mask=bytes(self._utterance_vad) if exit_span and self._utterance_vad else None,
                 vad_block_ms=self._vad.chunk_ms if self._vad is not None else 0,
                 private_cleared_through=self._private_cleared_through,
+                outside_blockers=outside_blockers,
             )
             self._finalizing = packet
             self._discard_late_private_window_locked(packet)
@@ -2767,6 +2870,7 @@ class LiveProcessor:
                 packet.pcm[:] = bytes(len(packet.pcm))
             packet.pcm = bytearray()
             packet.timeline = []
+            packet.outside_blockers = ()
             packet.window.spoken_intervals = None
             packet.vad_mask = None
             packet.exit_voice_span = None
@@ -3035,12 +3139,25 @@ class LiveProcessor:
         """Attribute one uninterrupted run; neither edge inference nor merging crosses loss."""
         if self.closed or packet.discarded or not units:
             return
-        # Touching segments overlap no duration, but still block edge inference.
-        relevant = [segment for segment in timeline if segment["end_ms"] >= offset]
+        # Segments outside the ASR window are retained only to block edge inference.
+        relevant = [
+            segment
+            for segment in timeline
+            if segment["start_ms"] < offset + packet.duration_ms and segment["end_ms"] > offset
+        ]
         attributed = []
         for unit in units:
             start, end = unit["start_ms"] + offset, unit["end_ms"] + offset
             attributed.append([unit, start, end, *_attribute(start, end, relevant)])
+        run_start, run_end = attributed[0][1], attributed[-1][2]
+        # At privacy-off the point itself can be private even when the run is public.
+        # Keep private and pre-renewal points out of attribution without splitting a group.
+        no_infer = {
+            index
+            for index, (_, start, end, _, _) in enumerate(attributed)
+            if start == end
+            and (start < self._unlabelled_before_ms or self._heard_private(start, end))
+        }
         # Save full coverage before the coverage and edge passes can assign labels.
         strict = {index for index, entry in enumerate(attributed) if entry[3] is not None}
         coverage = self.config.word_label_coverage
@@ -3052,7 +3169,9 @@ class LiveProcessor:
             # A carried-over segment may still block a label: any other speaker touching
             # the word, carried over or not, leaves it unlabelled.
             own = [segment for segment in relevant if segment["start_ms"] >= offset]
-            for entry in attributed:
+            for index, entry in enumerate(attributed):
+                if index in no_infer:
+                    continue
                 # The overlap flag stays the strict pass's, over every segment.
                 start, end = entry[1], entry[2]
                 label = _attribute(start, end, own, coverage)[0]
@@ -3064,12 +3183,12 @@ class LiveProcessor:
                 if label is not None and touching == {label}:
                     entry[3] = label
         inferred: set[int] = set()
-        if attributed and self.config.edge_attribution_ms and provenance == "diarization-timeline":
+        point_speakers: dict[int, set[str]] = {}
+        if self.config.edge_attribution_ms and provenance == "diarization-timeline":
             # Edge inference may use evidence only inside this uninterrupted run.
-            # Boundary-touching segments still block a competing label. At a loss,
-            # evidence entirely on its other side cannot supply that label itself.
+            # Outside segments can block a label, but cannot supply one. At a loss,
+            # evidence entirely on the other side cannot supply that label itself.
             # Keep strict attribution/overlap checks on the original timeline.
-            run_start, run_end = attributed[0][1], attributed[-1][2]
             edges = [
                 dict(
                     segment,
@@ -3085,8 +3204,24 @@ class LiveProcessor:
                 if (not loss_before or segment["end_ms"] > run_start)
                 and (not loss_after or segment["start_ms"] < run_end)
             ]
-            inferred = _attribute_edges(
-                attributed, evidence, self.config.edge_attribution_ms, blockers=edges
+            slack = self.config.edge_attribution_ms
+            blockers = [
+                segment
+                for segment in timeline
+                if segment["start_ms"] <= run_end + slack and segment["end_ms"] >= run_start - slack
+            ]
+            inferred, point_speakers = _attribute_edges(
+                attributed,
+                evidence,
+                slack,
+                blockers=blockers,
+                outside_blockers=packet.outside_blockers,
+                no_infer=no_infer,
+                public=(
+                    run_start >= self._unlabelled_before_ms
+                    and not self._heard_private(run_start, run_end)
+                ),
+                breaks_turn=self.config.turn_break,
             )
         if spoken_span is not None and packet.vad_mask is not None:
             # A punctuation or line-separator point can lack a timeline label. Keep its text and
@@ -3108,50 +3243,55 @@ class LiveProcessor:
                     for entry in marks:
                         entry[3:] = voice
         groups: list[dict[str, Any]] = []
-        for index, (unit, start, end, speaker, overlap) in enumerate(attributed):
+        for indices in _attribution_groups(attributed):
+            _, start, _, speaker, overlap = attributed[indices[0]]
             if speaker is not None and provenance == "diarization-utterance":
                 # Per-request labels are namespaced by utterance so that equal labels
                 # from independent requests can never be merged into one participant.
                 speaker = utterance_scoped_speaker(number, speaker)
-            diarized = index in strict and not overlap and provenance == "diarization-timeline"
-            if not groups or (groups[-1]["speaker"], groups[-1]["overlap"]) != (speaker, overlap):
-                groups.append(
-                    {
-                        "text": "",
-                        "diarized_head": None,
-                        "strict_word_labels": [],
-                        "start_ms": start,
-                        "end_ms": end,
-                        "speaker": speaker,
-                        "overlap": overlap,
-                    }
-                )
-            group = groups[-1]
-            previous, piece = group["text"], unit["text"]
-            # Leading whitespace disappears before publication.
-            if diarized and (group["diarized_head"] == len(previous) or not previous.strip()):
-                group["diarized_head"] = len(previous) + len(piece)
-            # Units can contain several words, or continue a word without whitespace.
-            # A split word is strict only if every piece has the same strict label.
-            label = speaker if diarized else None
-            labels = group["strict_word_labels"]
-            count = len(piece.split())
-            if count and previous and not previous[-1].isspace() and not piece[0].isspace():
-                if labels[-1] != label:
-                    labels[-1] = None
-                count -= 1
-            labels.extend([label] * count)
-            group["text"] += piece
-            group["end_ms"] = max(group["end_ms"], end)
-            if index in inferred:
-                # Edge-attributed words make the group's label partly inferred (#137).
-                group["inferred"] = True
-        kept = [group for group in groups if group["text"].strip()]
-        if len(kept) > 1:
+            group = {
+                "text": "",
+                "diarized_head": None,
+                "strict_word_labels": [],
+                "start_ms": start,
+                "end_ms": start,
+                "speaker": speaker,
+                "overlap": overlap,
+            }
+            for index in indices:
+                unit, _, end, _, _ = attributed[index]
+                diarized = index in strict and not overlap and provenance == "diarization-timeline"
+                previous, piece = group["text"], unit["text"]
+                # Leading whitespace disappears before publication.
+                if diarized and (group["diarized_head"] == len(previous) or not previous.strip()):
+                    group["diarized_head"] = len(previous) + len(piece)
+                # Units can contain several words, or continue a word without whitespace.
+                # A split word is strict only if every piece has the same strict label.
+                label = speaker if diarized else None
+                labels = group["strict_word_labels"]
+                count = len(piece.split())
+                if count and previous and not previous[-1].isspace() and not piece[0].isspace():
+                    if labels[-1] != label:
+                        labels[-1] = None
+                    count -= 1
+                labels.extend([label] * count)
+                group["text"] += piece
+                group["end_ms"] = max(group["end_ms"], end)
+                if index in inferred:
+                    # Edge-attributed words make the group's label partly inferred (#137).
+                    group["inferred"] = True
+                if speaker is None and index in point_speakers:
+                    group.setdefault("speaker_conflict", set()).update(point_speakers[index])
+            if group["text"].strip():
+                if not no_infer.isdisjoint(indices):
+                    # Keep the whole group unjoinable as a tail or inferred wake word.
+                    group["speaker_conflict"] = True
+                groups.append(group)
+        if len(groups) > 1:
             # Speaker boundaries divided this recognition window. None of the
             # groups can authenticate the statement without the other words.
             self._recognition_loss_end_ms = offset + packet.duration_ms
-        for index, group in enumerate(kept):
+        for index, group in enumerate(groups):
             if self.closed or packet.discarded:
                 return
             head = group["diarized_head"]
@@ -3194,7 +3334,7 @@ class LiveProcessor:
                 if not self._private_exit_available(number):
                     self._recognition_loss_end_ms = offset + packet.duration_ms
                     spoken_span = None
-                if len(kept) == 1 and spoken_span is not None:
+                if len(groups) == 1 and spoken_span is not None:
                     group["start_ms"], group["end_ms"] = (offset + ms for ms in spoken_span)
                     group["acoustic_span_ms"] = tuple(offset + ms for ms in acoustic_span)
                     group["exit_timings"] = tuple(
@@ -3221,7 +3361,7 @@ class LiveProcessor:
                 end = (group["end_ms"] - offset) * BYTES_PER_MS
                 self._emit(group, memoryview(pcm)[start:end])
             else:
-                self._merger.offer(group, complete=complete and index == len(kept) - 1)
+                self._merger.offer(group, complete=complete and index == len(groups) - 1)
 
     def _emit(self, group: dict[str, Any], private_pcm: memoryview | None = None) -> None:
         """Number and emit one finalized (possibly joined) turn; ids follow emission order."""

@@ -440,9 +440,11 @@ does not look cut off, so one thought becomes two or three requests
 
 - `complete_hold_ms` (default 0, off; 0 to 3,000) holds a `diarization-timeline` turn
   the model called complete for that long after its last word. Only the same labelled
-  speaker's continuation joins it (edge-attributed words count, marked inferred); an
-  unlabelled piece never does, even with tail join. Since the turn is finalized after
-  `end_of_turn.silence_ms` of silence, when no one speaks within the hold it delays every
+  speaker's continuation joins it. This includes a zero-length edge word inferred from
+  adjacent labelled text in the same uninterrupted ASR run, with the resulting turn
+  marked inferred. Tail join applies only while the turn is waiting for completion.
+  Since the turn is finalized after `end_of_turn.silence_ms` of silence, when no one
+  speaks within the hold it delays every
   complete request by about the hold minus that silence (900 ms for a 1,500 ms hold at
   600 ms), and a joined turn by the same after its last piece. If anyone starts speaking
   within the hold, the turn waits until that utterance is finalized, up to
@@ -460,6 +462,8 @@ does not look cut off, so one thought becomes two or three requests
   The backchannel is emitted as its own turn right after the held turn, so out of time
   order (its utterance id follows the joined turn's, though it started inside it). It
   counts as the speech after the turn only when it came after the turn's last word.
+  Competing speaker evidence on a zero-length backchannel can block an inferred label
+  and still allow the backchannel to be emitted separately as a bridge.
   Any other speech by someone else releases the held turn, so turns never join across a
   change of speaker.
 

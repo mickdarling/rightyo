@@ -70,6 +70,93 @@ class TurnMergerTests(unittest.TestCase):
         self.merger.flush()
         self.assertEqual(self.texts(), ["Haili, what time is it?"])
 
+    def test_wait_tail_join_already_joins_a_single_unlabelled_word(self):
+        merger = pause_merger(self.emitted, pause=2500, gap=3000, tail_join_ms=1000)
+        first = "Rightyo, please check the first item in the long list we made yesterday"
+        last = (
+            "check the next item in the second list that we put together earlier this morning too."
+        )
+        for piece in (
+            fragment(first, 0, 1500),
+            fragment("and", 2140, 2140, speaker=None),
+            fragment(last, 2200, 4000),
+        ):
+            merger.offer(piece, complete=False)  # WAIT
+        merger.due(6999, None)
+        self.assertEqual(self.emitted, [])
+        merger.due(7000, None)
+        (turn,) = self.emitted
+        self.assertEqual(
+            (turn["text"], turn["speaker"], turn["inferred"]),
+            (f"{first} and {last}", "Speaker A", True),
+        )
+
+    def test_complete_hold_releases_unlabelled_point_and_expires_without_reemission(self):
+        merger = pause_merger(
+            self.emitted,
+            pause=2500,
+            gap=3000,
+            tail_join_ms=1000,
+            complete_hold_ms=3000,
+            reply_wait_ms=1200,
+        )
+        owner = fragment("Rightyo, check the first item.", 0, 1530)
+        word = fragment("and", 3670, 3670, speaker=None)
+        merger.offer(owner, complete=True)
+        merger.due(word["start_ms"], word["start_ms"])
+        self.assertEqual(self.emitted, [])
+        merger.offer(word)
+        self.assertEqual(self.emitted, [owner, word])  # Both gaps unobserved, as before.
+        merger.due(4530, None)
+        merger.due(10000, None, stalled_ms=5000)
+        merger.flush()
+        self.assertEqual(self.emitted, [owner, word])
+
+    def test_conflicting_backchannel_bridges_and_emits_without_internal_evidence(self):
+        merger = pause_merger(
+            self.emitted,
+            pause=2500,
+            gap=3000,
+            complete_hold_ms=3000,
+            tail_join_ms=1000,
+            bridge_backchannels=True,
+        )
+        merger.offer(fragment("check the first item", 0, 1000), complete=True)
+        yeah = fragment("yeah", 1500, 1500, speaker=None)
+        merger.offer(dict(yeah, speaker_conflict={"Speaker B"}))
+        merger.offer(fragment("and the next one", 1600, 2000))
+        merger.flush()
+        self.assertEqual(
+            self.emitted,
+            [
+                fragment("check the first item and the next one", 0, 2000),
+                yeah,
+            ],
+        )
+        self.assertTrue(all("speaker_conflict" not in turn for turn in self.emitted))
+
+    def test_wake_join_compares_point_evidence_with_the_continuation_speaker(self):
+        for speaker in ("Speaker A", "Speaker B"):
+            with self.subTest(speaker=speaker):
+                self.emitted.clear()
+                merger = TurnMerger(
+                    1000,
+                    24000,
+                    self.emitted.append,
+                    wake_word=lambda text: text == "Rightyo,",
+                    owner=lambda piece: piece["speaker"] == "Speaker A",
+                )
+                wake = fragment("Rightyo,", 0, 0, speaker=None)
+                owner = fragment("check the time", 200, 600)
+                merger.offer(dict(wake, speaker_conflict={speaker}), complete=True)
+                merger.offer(owner)
+                merger.flush()
+                if speaker == "Speaker A":
+                    self.assertEqual(self.texts(), ["Rightyo, check the time"])
+                    self.assertIs(self.emitted[0]["inferred"], True)
+                else:
+                    self.assertEqual(self.emitted, [wake, owner])
+
     def test_different_speakers_are_not_joined(self):
         self.merger.offer(fragment("Haili, what time is", 0, 900))
         self.merger.offer(fragment("it?", 1200, 1400, speaker="Speaker B"))

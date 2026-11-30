@@ -15,7 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from rightyo.contracts import SpeakerPriority, Turn
+from rightyo.contracts import Dismissal, SpeakerPriority, Turn
 from rightyo.credentials import CredentialError
 from rightyo.live_audio import LiveAudioError, LiveProcessor
 from rightyo.memory import MemorySessionLimitError
@@ -27,12 +27,41 @@ from rightyo.prototype import (
 )
 from rightyo.providers import MockProvider, ProviderError
 from rightyo.smart_turn import EndOfTurn
+from rightyo.speaker_id import SpeakerIdConfig
 from rightyo.tool_events import SpeechEvents
 
 if __package__:
-    from .test_live_audio import SILENCE, VOICE, FakeDiarizer, document
+    from .test_live_audio import (
+        EDGE_CONTINUATION,
+        EDGE_POINT_MS,
+        EDGE_PREFIX,
+        EDGE_SETTINGS,
+        EDGE_WORD,
+        SILENCE,
+        VOICE,
+        EdgeWordDiarizer,
+        FakeDiarizer,
+        document,
+        finalize_edge_window,
+        publish_edge_window,
+    )
+    from .test_turn_merge import BoundShadow
 else:
-    from test_live_audio import SILENCE, VOICE, FakeDiarizer, document
+    from test_live_audio import (
+        EDGE_CONTINUATION,
+        EDGE_POINT_MS,
+        EDGE_PREFIX,
+        EDGE_SETTINGS,
+        EDGE_WORD,
+        SILENCE,
+        VOICE,
+        EdgeWordDiarizer,
+        FakeDiarizer,
+        document,
+        finalize_edge_window,
+        publish_edge_window,
+    )
+    from test_turn_merge import BoundShadow
 
 THREE_HOURS_MS = 3 * 60 * 60 * 1000
 
@@ -322,6 +351,160 @@ class ControllerTests(unittest.TestCase):
 
     def test_stdin_brief_gap_joins_complete_held_owner(self):
         self.run_input_gap(verdict="complete")
+
+    def test_salvaged_edge_word_dispatches_one_owner_request_without_owner_authority(self):
+        self._assert_edge_word_dispatch(stop=False)
+
+    def test_inferred_owner_stop_phrase_at_privacy_off_leaves_guest_request_active(self):
+        self._assert_edge_word_dispatch(stop=True)
+
+    def _assert_edge_word_dispatch(self, *, stop):
+        shadow = BoundShadow({"Speaker A": ("bound", "owner"), "Speaker B": ("bound", "guest")})
+        events = SpeechEvents()
+        provider = FakeHosted()
+        held, reports = [], []
+        guest_text = "Rightyo, check the guest item."
+        stop_head = "Rightyo, list lights and"
+        text = f"{stop_head} fans" if stop else f"{EDGE_PREFIX} {EDGE_WORD} {EDGE_CONTINUATION}"
+        rules = SpeakerPriority(owners=("owner",), stop_phrases=("rightyo list lights and fans",))
+        self.assertEqual(rules.is_stop_phrase(text), stop)
+
+        class Diarizer(EdgeWordDiarizer):
+            def segments(self):
+                timeline = super().segments()
+                if self.through_ms == 1926900:
+                    timeline.append({"start_ms": 1926520, "end_ms": 1926900, "speaker": 2})
+                return timeline
+
+        class WindowReplay(LiveProcessor):
+            def finish(self):
+                self.on_turn(
+                    Turn(
+                        self.config.session_id,
+                        "guest",
+                        1,
+                        1920000,
+                        1920500,
+                        guest_text,
+                        "Speaker B",
+                        True,
+                        False,
+                        "fake-local-recognizer",
+                        "causal-replay",
+                        "diarization-timeline",
+                    )
+                )
+                await_condition(lambda: bool(events._open))
+                self._counter = 17
+                if stop:
+                    # Only the leading point was heard in privacy. The trailing point
+                    # is inferred and completes an exact configured whole-turn stop.
+                    events.duck(True, now_ms=EDGE_POINT_MS - 100)
+                    events.duck(False, now_ms=EDGE_POINT_MS)
+                    publish_edge_window(
+                        self,
+                        parts=[
+                            (" privateprefix", 110, 110),
+                            (" " + stop_head, 170, 900),
+                            (" fans", 900, 900),
+                        ],
+                    )
+                    # Exercise the no-leak assertions with a point carrying B evidence.
+                    finalize_edge_window(
+                        self,
+                        1926500,
+                        400,
+                        [(" yeah", 100, 100)],
+                        27,
+                    )
+                else:
+                    publish_edge_window(self, first=True)
+                    held.append((self._counter, self._merger.hold_ms))
+                    publish_edge_window(self)
+                super().finish()
+
+        asset = self.config.whisper_model
+        state_path = Path(self.directory.name) / "edge-states.jsonl"
+        controller = PrototypeController(
+            replace(
+                self.config,
+                **EDGE_SETTINGS,
+                speakers=rules,
+                speaker_id=SpeakerIdConfig(asset, asset, live=True, roles=True),
+                dismissal=Dismissal() if stop else None,
+                decision_state_log=state_path,
+            ),
+            processor_factory=lambda config, emit: WindowReplay(
+                replace(config, diarizer=lambda config: Diarizer(config, late=not stop)), emit
+            ),
+            event_publisher=events,
+            provider_factory=lambda **_: provider,
+            speaker_id_factory=lambda settings, *, report: shadow,
+            report=reports.append,
+        )
+        self.addCleanup(controller.close)
+        with (
+            patch.object(controller, "_silero_vad", return_value=None),
+            patch.object(events, "transcript", wraps=events.transcript) as transcript,
+        ):
+            controller.start({"mode": "demo", "use_jev": True})
+            await_condition(lambda: controller.snapshot(heartbeat=False)["phase"] == "complete")
+            output = controller.drain_events()
+            open_at_end = dict(events._open)
+        self.assertEqual(held, [] if stop else [(17, 3000)])
+        requests = [e for e in output if e["type"] == "request"]
+        guest, *owner = requests
+        self.assertEqual(
+            (guest["turn"]["text"], guest["turn"]["role"]),
+            (guest_text, "participant"),
+        )
+        self.assertIn(guest["request_id"], open_at_end)
+        self.assertFalse(any(e["type"] == "override" for e in output))
+        owner_id = "live-19" if stop else "live-18"
+        dismissals = [
+            (e["utterance_id"], e["reason"], e["scope"], e["withdrawn_request_ids"])
+            for e in output
+            if e["type"] == "dismiss"
+        ]
+        if stop:
+            # Any speaker can stop playback. The inferred owner cannot withdraw a request.
+            self.assertEqual(dismissals, [(owner_id, "stop-phrase", ["playback"], [])])
+            self.assertEqual(owner, [])
+        else:
+            self.assertEqual(dismissals, [])
+            self.assertEqual(
+                [(e["turn"]["text"], e["turn"]["role"]) for e in owner],
+                [(text, "owner")],
+            )
+            self.assertIn(owner[0]["request_id"], open_at_end)
+        backchannel = [("live-20", "yeah", "unknown")] if stop else []
+        self.assertEqual(
+            [
+                (e["turn"]["utterance_id"], e["turn"]["text"], e["turn"]["role"])
+                for e in output
+                if e["type"] == "transcript"
+            ],
+            [("guest", guest_text, "participant"), (owner_id, text, "owner"), *backchannel],
+        )
+        self.assertEqual(provider.requests, 3 if stop else 2)
+        self.assertEqual(shadow.inferred, [owner_id])
+        joined = next(
+            call for call in transcript.call_args_list if call.args[0].utterance_id == owner_id
+        )
+        self.assertIs(joined.kwargs["inferred"], True)
+        self.assertEqual(joined.kwargs["diarized_head"], len(stop_head if stop else EDGE_PREFIX))
+        self.assertEqual(events._standing_reason(joined.args[0], "owner"), "strict_owner")
+        self.assertEqual(events._authority_role(owner_id, "owner"), "unknown")
+        states = state_path.read_text()
+        self.assertEqual(len(states.splitlines()), provider.requests)
+        self.assertNotIn("speaker_conflict", states)
+        self.assertNotIn("speaker_conflict", json.dumps(output))
+        self.assertNotIn("speaker_conflict", "\n".join(reports))
+        self.assertNotIn("privateprefix", states)
+        self.assertNotIn("privateprefix", json.dumps(output))
+        for call in transcript.call_args_list:
+            self.assertFalse(hasattr(call.args[0], "speaker_conflict"))
+            self.assertNotIn("speaker_conflict", call.args[0].to_dict())
 
     def test_microphone_brief_gap_joins_owner_at_utterance_cap(self):
         self.run_input_gap(mode="microphone")
