@@ -457,6 +457,27 @@ class StdinListenTests(unittest.TestCase):
             thread.join(10)
         self.assertEqual(result.get("code"), 0)
 
+    def test_each_stdin_timeout_calls_release_pending_on_legacy_processor(self):
+        calls = []
+
+        def release_pending(processor):
+            calls.append(len(processor.received))
+
+        with (
+            patch.object(Processor, "release_pending", release_pending, create=True),
+            patch.object(
+                StdinPcmCapture, "read", side_effect=[bytes(PCM_CHUNK_BYTES), None, None, b""]
+            ),
+        ):
+            code = listen(
+                self.args,
+                output=io.StringIO(),
+                controller_factory=self.factory,
+                audio_input=io.BytesIO(),
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, [PCM_CHUNK_BYTES, PCM_CHUNK_BYTES])
+
     def test_sigterm_after_an_overrun_still_reports_the_overrun(self):
         def terminate_after_overrun(captures):
             deadline = time.monotonic() + 5

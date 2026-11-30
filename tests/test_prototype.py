@@ -29,7 +29,10 @@ from rightyo.providers import MockProvider, ProviderError
 from rightyo.smart_turn import EndOfTurn
 from rightyo.tool_events import SpeechEvents
 
-from .test_live_audio import SILENCE, VOICE, FakeDiarizer, document
+if __package__:
+    from .test_live_audio import SILENCE, VOICE, FakeDiarizer, document
+else:
+    from test_live_audio import SILENCE, VOICE, FakeDiarizer, document
 
 THREE_HOURS_MS = 3 * 60 * 60 * 1000
 

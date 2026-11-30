@@ -653,7 +653,9 @@ def _release_pending(processor) -> None:
 def _input_stalled(processor, idle_since: float) -> None:
     """Check the hold deadline using time since processing the last chunk ended."""
     stalled = getattr(processor, "input_stalled", None)
-    if stalled is not None:
+    if stalled is None:
+        _release_pending(processor)
+    else:
         stalled(int((time.monotonic() - idle_since) * 1000))
 
 

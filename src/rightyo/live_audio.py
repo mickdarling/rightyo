@@ -2485,8 +2485,16 @@ class LiveProcessor:
             return
         hold_ms = self._merger.hold_ms
         emitted = self._counter
-        self._merger.due(stall.received_ms, stall.open_since_ms, stalled_ms=stall.stalled_ms)
-        if self._merger.holding and stall.stalled_ms >= self._input_stall_cap_ms:
+        # Recovery may have delayed this barrier while new PCM opened a continuation.
+        open_since_ms = stall.open_since_ms
+        if self._utterance and (open_since_ms is None or self._utterance_start < open_since_ms):
+            open_since_ms = self._utterance_start
+        self._merger.due(stall.received_ms, open_since_ms, stalled_ms=stall.stalled_ms)
+        if (
+            self._merger.holding
+            and self._received_ms == stall.received_ms
+            and stall.stalled_ms >= self._input_stall_cap_ms
+        ):
             # The input can die mid-utterance. Flush the held turn and leave the
             # unfinished audio for the normal input, EOF or cancellation path.
             self._merger.flush()

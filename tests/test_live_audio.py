@@ -259,6 +259,36 @@ class LiveProcessorTests(unittest.TestCase):
         )
         self.assertEqual(self.reports, [])
 
+    def test_queued_input_stall_keeps_continuation_opened_during_recovery(self):
+        def defer_recovery(recovery):
+            recovery.expires = float("inf")
+
+        first = "Rightyo, check the first item."
+        # Exercise both the hold deadline and a stale hard cap.
+        for stalled_ms in (3000, 3200):
+            with self.subTest(stalled_ms=stalled_ms):
+                self.turns.clear()
+                self.transcribe.side_effect = [
+                    document(-100, 11800, " Rejected timing."),
+                    document(0, 11800, " " + first),
+                    document(150, 350, " Continue."),
+                ]
+                with patch.object(_WindowRecovery, "start", defer_recovery):
+                    self.hold_at_utterance_cap(
+                        merge_gap_ms=2000,
+                        turn_owner_pause_ms=3200,
+                        turn_owner=lambda turn: turn["speaker"] == "Speaker A",
+                    )
+                    recovery = self.processor._recovery
+                    self.assertIsNotNone(recovery)
+                    self.input_stalled(stalled_ms)
+                    self.feed(SILENCE, 7)
+                    self.feed(VOICE, 10)
+                    recovery._run()
+                    self.feed(VOICE, 1)
+                self.processor.finish()
+                self.assertEqual([turn.text for turn in self.turns], [first + " Continue."])
+
     def test_input_stall_waits_for_recovery_and_applies_latest_timeout_on_resume(self):
         def defer_recovery(recovery):
             recovery.expires = float("inf")
