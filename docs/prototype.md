@@ -215,6 +215,63 @@ a separate physical test.
 .venv/bin/rightyo prototype --config local/prototype.json --port 8766
 ```
 
+## Host behaviour override at spawn
+
+A host can pass `--behaviour-override PATH` to `rightyo listen` alongside its usual
+`--config PATH`. The validated prototype config supplies the defaults. The JSON file
+overrides only the fields it supplies, and each section it changes must already be
+configured. An empty override leaves the base values in effect. Coaching mode refuses
+the flag.
+
+| Allowed key | Value | What it controls |
+| --- | --- | --- |
+| `conversation.follow_up_min_probability` | Number greater than 0 and at most 1 | Sets the ordinary floor for promoting an uncertain turn to a follow-up. Existing appendix, enrolled-speaker and spoken-answer rules still apply. |
+| `acknowledgement.min_confidence` | Number from 0 through 1 | Sets the acknowledgement floor for unnamed requests. |
+| `acknowledgement.follow_up_min_confidence` | Number from 0 through 1 | Sets a separate acknowledgement floor for unnamed follow-ups. If neither file supplies a separate floor, the effective value is `min_confidence`. |
+
+```json
+{
+  "conversation": {"follow_up_min_probability": 0.82},
+  "acknowledgement": {"min_confidence": 0.88, "follow_up_min_confidence": 0.95}
+}
+```
+
+The host must write the override into a fresh private file (mode `0600` at creation)
+in a host-controlled directory and atomically rename it into place after writing.
+RightyO requires a readable, singly linked regular file of at most 4,096 bytes of
+UTF-8 JSON, owned by the listener's effective user, with group and world write bits
+clear. It refuses a symlink at the file itself, checks for metadata changes across
+the read, and on macOS refuses file ACL entries that grant write access. Invalid
+files, unknown sections or keys, duplicate keys, wrong types, nulls and nonfinite
+or out-of-range numbers refuse startup with exit status 2 and a stderr error that
+omits the path and file contents.
+
+The host owns playback and can turn off instant acknowledgement clips by skipping them.
+Without an `acknowledgement` section in the base config, requests are ungated and the host
+may acknowledge every request. With the gate configured, a name can still qualify a
+request for acknowledgement. The following settings stay in the base configuration
+or with the host's existing controls.
+
+- `acknowledgement.dedup_window_ms` controls repeat clips after dispatch.
+- `conversation.window_ms` and `closing_phrases` control the lifetime of an engagement.
+  `appendix_ms`, `require_cue`, `cue_min_attend`, `continuation_cue` and the
+  `answer_follow_up_*` settings tune specific paths through that engagement.
+- `conversation.require_guest_address`, `cue_when_others_ms` and `presence_min_*` govern
+  guest and presence policy. `speaker_id.enrolled_follow_up_min_probability` belongs to
+  the enrolled-speaker policy along with identity and role settings.
+- `addressing` and `other_agents` define who can be addressed. `decision` sets the
+  general attention policy and provider consent. Request forming shapes the downstream
+  payload. Dismissal, meeting and media have their own policy and controls.
+- Privacy, capture, speech gating, models, asset paths, turn assembly and diarization
+  are operator settings.
+
+With the flag, stderr reports one `rightyo: behaviour_override` line with the three
+effective settings. It uses `inactive` for an unconfigured section. The
+[tool contract](tool-api.md#spawn-time-behaviour-override) lists which settings are
+also visible on the event stream and how to inspect them without starting a listener.
+Restart the child to apply a replacement file. Form 2, updating these values over the
+control descriptor while the listener is running, is future work.
+
 ## Silero VAD for leaving Privacy by voice
 
 A voice exit needs speech and silence observations from a local Silero VAD worker.

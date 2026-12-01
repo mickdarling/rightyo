@@ -1359,6 +1359,33 @@ answer cannot be told apart from the clip, and the window decides.
 (#122), and no acknowledgement for continuation fragments while a turn is still open
 ([#84](https://github.com/mickdarling/rightyo/issues/84)), are separate work.
 
+## Spawn-time behaviour override
+
+Hosts can add `--behaviour-override PATH` to their `listen` invocation to apply the
+[three allowed settings](prototype.md#host-behaviour-override-at-spawn) at startup.
+`listen --coaching` refuses the flag.
+The child keeps the same event schema and top-level `session.started` keys. The only advertised
+values that can change are `conversation.follow_up_min_probability`,
+`acknowledgement.min_confidence` and `acknowledgement.follow_up_min_confidence`.
+The `acknowledgement` object includes `follow_up_min_confidence` whenever the base
+config or override supplies a separate floor. Hosts that decode `conversation` and
+`acknowledgement` as raw JSON, including Hailing Station, can continue using their
+presence to detect the configured features.
+
+The content-free stderr diagnostic carries all three effective settings, including
+the effective follow-up acknowledgement floor.
+A host that discards child stderr can use the fixture helper to obtain the same
+diagnostic and a deterministic started event without capture or model startup.
+
+```sh
+PYTHONPATH=src python3 scripts/emit_started_event.py \
+  --config BASE.json --behaviour-override OVERRIDE.json --out STARTED.json
+```
+
+Read the line prefixed `rightyo: behaviour_override` from the helper's stderr.
+Applying a different override requires a child restart. Live controls for these
+settings are future work.
+
 ## Natural dismissal and barge-in
 
 Wake-word-free attention ([#96](https://github.com/mickdarling/rightyo/issues/96)) will

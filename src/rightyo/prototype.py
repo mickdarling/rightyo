@@ -7,8 +7,10 @@ import hmac
 import inspect
 import json
 import math
+import os
 import queue
 import secrets
+import stat
 import sys
 import threading
 import time
@@ -265,6 +267,137 @@ def _reject_constant(_value):
     raise ValueError("Invalid JSON constant")
 
 
+_BEHAVIOUR_KEYS = {
+    "conversation": ("follow_up_min_probability",),
+    "acknowledgement": ("min_confidence", "follow_up_min_confidence"),
+}
+_MAX_BEHAVIOUR_BYTES = 4096
+
+
+def _unique_behaviour_object(pairs):
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise PrototypeError("Behaviour override has duplicate keys")
+    return value
+
+
+def _macos_acl_grants_write(fd: int) -> bool:
+    """Inspect the opened file's extended ACL using the Darwin sys/acl.h API."""
+    import ctypes
+    import errno
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    pointer = ctypes.c_void_p
+    libc.acl_get_fd_np.argtypes = (ctypes.c_int, ctypes.c_int)
+    libc.acl_get_fd_np.restype = pointer
+    libc.acl_get_entry.argtypes = (pointer, ctypes.c_int, ctypes.POINTER(pointer))
+    libc.acl_get_tag_type.argtypes = (pointer, ctypes.POINTER(ctypes.c_int))
+    libc.acl_get_permset_mask_np.argtypes = (pointer, ctypes.POINTER(ctypes.c_uint64))
+    libc.acl_free.argtypes = (pointer,)
+
+    acl_type_extended = 0x100
+    acl_extended_allow = 1
+    write_permissions = (
+        (1 << 2)  # ACL_WRITE_DATA
+        | (1 << 4)  # ACL_DELETE
+        | (1 << 5)  # ACL_APPEND_DATA
+        | (1 << 8)  # ACL_WRITE_ATTRIBUTES
+        | (1 << 10)  # ACL_WRITE_EXTATTRIBUTES
+        | (1 << 12)  # ACL_WRITE_SECURITY
+        | (1 << 13)  # ACL_CHANGE_OWNER
+    )
+    acl = libc.acl_get_fd_np(fd, acl_type_extended)
+    if not acl:
+        # Darwin returns ENOENT if the open file has no extended ACL.
+        if ctypes.get_errno() == errno.ENOENT:
+            return False
+        raise OSError
+    try:
+        entry = pointer()
+        tag = ctypes.c_int()
+        mask = ctypes.c_uint64()
+        index = 0
+        while libc.acl_get_entry(acl, index, ctypes.byref(entry)) == 0:
+            if libc.acl_get_tag_type(entry, ctypes.byref(tag)) != 0:
+                raise OSError
+            if tag.value == acl_extended_allow:
+                if libc.acl_get_permset_mask_np(entry, ctypes.byref(mask)) != 0:
+                    raise OSError
+                if mask.value & write_permissions:
+                    return True
+            index += 1
+        if ctypes.get_errno() != errno.EINVAL:  # No entry at this index.
+            raise OSError
+        return False
+    finally:
+        libc.acl_free(acl)
+
+
+def _read_behaviour_override(path: Path) -> dict:
+    if not all(hasattr(os, name) for name in ("O_NOFOLLOW", "O_NONBLOCK", "geteuid")):
+        raise PrototypeError("Behaviour override requires secure file opening")
+    try:
+        with open(
+            path,
+            "rb",
+            opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK),
+        ) as source:
+            info = os.fstat(source.fileno())
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or info.st_nlink != 1
+                or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+            ):
+                raise OSError
+            if sys.platform == "darwin":
+                try:
+                    grants_write = _macos_acl_grants_write(source.fileno())
+                except (AttributeError, OSError):
+                    raise PrototypeError("Behaviour override could not verify file ACL") from None
+                if grants_write:
+                    raise PrototypeError(
+                        "Behaviour override refuses file ACLs that grant write access"
+                    )
+            content = source.read(_MAX_BEHAVIOUR_BYTES + 1)
+            after = os.fstat(source.fileno())
+            if any(
+                getattr(info, field) != getattr(after, field)
+                for field in (
+                    "st_size",
+                    "st_mtime_ns",
+                    "st_ctime_ns",
+                    "st_dev",
+                    "st_ino",
+                    "st_mode",
+                    "st_uid",
+                    "st_gid",
+                    "st_nlink",
+                )
+            ):
+                raise PrototypeError("Behaviour override changed while reading")
+    except OSError:
+        raise PrototypeError(
+            "Behaviour override requires a readable, user-owned regular file, singly linked, "
+            "with no file symlink or group/world write permission"
+        ) from None
+    if len(content) > _MAX_BEHAVIOUR_BYTES:
+        raise PrototypeError("Behaviour override exceeds 4096 bytes")
+    try:
+        raw = json.loads(
+            content.decode("utf-8"),
+            object_pairs_hook=_unique_behaviour_object,
+            parse_constant=_reject_constant,
+        )
+    except PrototypeError:
+        raise
+    except (ValueError, RecursionError):
+        raise PrototypeError("Behaviour override requires valid UTF-8 JSON") from None
+    if not isinstance(raw, dict) or raw.keys() - _BEHAVIOUR_KEYS.keys():
+        raise PrototypeError("Behaviour override requires an object with allowed sections only")
+    return raw
+
+
 def validate_session_budget(value: Any) -> int | None:
     """None means no session ceiling; otherwise a positive whole number of seconds."""
     if value is None:
@@ -407,7 +540,7 @@ class PrototypeConfig:
         return is_synthetic(self.transcriber) or is_synthetic(self.diarizer)
 
     @classmethod
-    def load(cls, path: Path) -> PrototypeConfig:
+    def load(cls, path: Path, *, behaviour_override: Path | None = None) -> PrototypeConfig:
         try:
             with path.open("rb") as source:
                 content = source.read(65537)
@@ -609,13 +742,49 @@ class PrototypeConfig:
                 # Roles from voiceprints name enrolled identifiers in `speakers`; with
                 # none named every voice would be a participant, which is a mistake.
                 raise ValueError
-            return config
         except (DecisionConfigError, RetentionConfigError):
             raise
         except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
             raise PrototypeError(
                 "Prototype requires an existing local asset configuration"
             ) from None
+        if behaviour_override is None:
+            return config
+        return config._with_behaviour_override(behaviour_override)
+
+    def _with_behaviour_override(self, path: Path) -> PrototypeConfig:
+        changes = {}
+        for section, updates in _read_behaviour_override(path).items():
+            if not isinstance(updates, dict) or updates.keys() - _BEHAVIOUR_KEYS[section]:
+                raise PrototypeError(f"Behaviour override {section} requires allowed keys only")
+            if not updates:
+                continue
+            current = getattr(self, section)
+            if current is None:
+                raise PrototypeError(f"Behaviour override requires configured {section}")
+            if any(value is None for value in updates.values()):
+                raise PrototypeError(f"Behaviour override {section} values must be non-null")
+            try:
+                changes[section] = replace(current, **updates)
+            except (ContractError, OverflowError) as error:
+                # Both contracts' validation errors use fixed text. Very large JSON
+                # integers may overflow the probability validator's float conversion.
+                rule = str(error) if isinstance(error, ContractError) else "invalid probability"
+                raise PrototypeError(f"Behaviour override {section}: {rule}") from None
+        return replace(self, **changes)
+
+    def behaviour_summary(self) -> str:
+        """A startup diagnostic containing only fixed labels and effective scalar settings."""
+        fields = ["behaviour_override"]
+        for section, keys in _BEHAVIOUR_KEYS.items():
+            current = getattr(self, section)
+            for key in keys:
+                value = getattr(current, key, None)
+                if current is not None and key == "follow_up_min_confidence" and value is None:
+                    value = current.min_confidence
+                token = "inactive" if value is None else json.dumps(value)
+                fields.append(f"{section}.{key}={token}")
+        return " ".join(fields)
 
 
 def _takes_keyword(factory: Any, name: str) -> bool:

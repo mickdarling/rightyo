@@ -319,7 +319,11 @@ def listen(args, *, output=None, controller_factory=PrototypeController, audio_i
         raise PrototypeError("--control-fd needs --mode stdin and a descriptor above 2")
     output = sys.stdout if output is None else output
     addressing = addressing_from_args(args)
-    config = PrototypeConfig.load(Path(args.config))
+    behaviour_override = getattr(args, "behaviour_override", None)
+    coaching = getattr(args, "coaching", False)
+    if behaviour_override is not None and coaching:
+        raise PrototypeError("--behaviour-override is refused with --coaching")
+    config = PrototypeConfig.load(Path(args.config), behaviour_override=behaviour_override)
     # The configuration's `decision` section is the file form of --use-jev --allow-hosted
     # (both validated at load). Flags still apply on their own; neither source can turn
     # the other's Jev selection off, and the section never consents to hosted speech.
@@ -353,7 +357,6 @@ def listen(args, *, output=None, controller_factory=PrototypeController, audio_i
         # file's `dismissal` section keeps its own values.
         config = replace(config, dismissal=dismissal_from_args(args))
     # Stdout carries the events; acknowledgement-gating notes (#132) go to stderr.
-    coaching = getattr(args, "coaching", False)
     # Starting private (hailing-station #735 S-2b) is honoured only where privacy mode v3 is
     # advertised; anywhere else it is refused rather than starting un-private.
     start_private = getattr(args, "start_private", False) is True
@@ -361,6 +364,8 @@ def listen(args, *, output=None, controller_factory=PrototypeController, audio_i
         raise PrototypeError("--start-private is refused with --coaching")
     if start_private and config.hosted_speech:
         raise PrototypeError("--start-private is refused with a hosted speech backend")
+    if behaviour_override is not None:
+        _stderr(config.behaviour_summary())
     # A coaching listener's control descriptor carries only coaching records (it refuses a
     # duck or meeting line), so it advertises neither mode (hailing-station #735).
     events = SpeechEvents(
@@ -389,7 +394,7 @@ def listen(args, *, output=None, controller_factory=PrototypeController, audio_i
         consent["audio_provenance"] = provenance
     # Host opt-ins from the environment (rightyo#164); absent, nothing changes.
     consent.update(host_options())
-    if getattr(args, "coaching", False):
+    if coaching:
         from rightyo.coaching_listen import run
 
         return run(
