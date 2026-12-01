@@ -389,6 +389,9 @@ def main(argv: list[str] | None = None) -> int:
     listen = commands.add_parser("listen", help="explicit foreground speech JSONL tool")
     listen.add_argument("--config", type=Path, required=True)
     listen.add_argument(
+        "--behaviour-override", type=Path, help="host-owned JSON with spawn-time behaviour settings"
+    )
+    listen.add_argument(
         "--mode",
         choices=("microphone", "demo", "stdin"),
         required=True,

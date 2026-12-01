@@ -12,6 +12,7 @@ that any configured backend or live capability works.
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 
 from rightyo.live_speaker_id import EnrolledRoles
@@ -61,11 +62,14 @@ def started_event(config: PrototypeConfig) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, type=Path)
+    parser.add_argument("--behaviour-override", type=Path)
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     try:
-        config = PrototypeConfig.load(args.config)
+        config = PrototypeConfig.load(args.config, behaviour_override=args.behaviour_override)
         args.out.write_text(encode_json(started_event(config)) + "\n", encoding="utf-8")
+        if args.behaviour_override is not None:
+            print(f"rightyo: {config.behaviour_summary()}", file=sys.stderr)
     except (PrototypeError, OSError) as error:
         parser.error(str(error))
 
