@@ -25,6 +25,7 @@ from rightyo.contracts import (
     DEFAULT_STOP_PHRASES,
     Addressing,
     ContractError,
+    Conversation,
     DecisionEvent,
     Dismissal,
     ProviderDecision,
@@ -44,6 +45,7 @@ from rightyo.providers import (
     dismissal_judgement,
     parse_response,
 )
+from rightyo.self_voice import SelfVoiceConfig
 from rightyo.tool import replay
 from rightyo.tool_events import SpeechEvents
 from rightyo.turn_merge import TurnMerger
@@ -415,10 +417,22 @@ class ContractTests(unittest.TestCase):
 
 
 class DismissEventTests(unittest.TestCase):
-    def start(self, dismissal=WINDOW, priority=None, addressing=NAMES):
-        self.events = SpeechEvents()
+    def start(
+        self,
+        dismissal=WINDOW,
+        priority=None,
+        addressing=NAMES,
+        *,
+        request_control=False,
+        **settings,
+    ):
+        self.events = SpeechEvents(request_control=request_control)
         self.events.start(
-            "dismissal-test", dismissal=dismissal, priority=priority, addressing=addressing
+            "dismissal-test",
+            dismissal=dismissal,
+            priority=priority,
+            addressing=addressing,
+            **settings,
         )
         self.events.drain()
 
@@ -659,6 +673,309 @@ class DismissEventTests(unittest.TestCase):
             current = turn(f"t{index}", index * 2000, index * 2000 + 900, "Haili, what time is it?")
             events = self.deliver(current, dismissal=judged)
             self.assertEqual([e["type"] for e in events], ["transcript", "attention", "request"])
+
+    def test_attended_tasks_with_control_words_still_dispatch(self):
+        for task, kind in (
+            ("cancel my meeting", "stop"),
+            ("stop the timer", "stop"),
+            ("write a goodbye message", "disengage"),
+            ("cancel the subscription", "stop"),
+            ("cancel my dentist appointment", "stop"),
+            ("stop the alarm", "stop"),
+            ("could you turn off the kitchen lights?", "stop"),
+            ("draft a farewell email", "disengage"),
+        ):
+            for prefix in ("", "Haili, "):
+                text = prefix + task
+                with self.subTest(text=text, dismissal=kind):
+                    self.start()
+                    self.deliver(turn("earlier", 0, 800, "Read the chart."))
+                    # An earlier request outside the withdrawal window leaves a world task.
+                    start = 800 + WINDOW.window_ms + 1
+                    events = self.deliver(
+                        turn("task", start, start + 800, text), dismissal=(kind, 0.97)
+                    )
+                    self.assertEqual(
+                        [e["type"] for e in events], ["transcript", "attention", "request"]
+                    )
+                    attention, request = events[1:]
+                    self.assertEqual(attention["request_id"], request["request_id"])
+                    self.assertEqual(attention["decision"], request["decision"])
+                    self.assertEqual(request["turn"]["text"], text)
+                    self.assertEqual(request["decision"]["dismissal"], "uncertain")
+                    self.assertEqual(request["decision"]["dismissal_confidence"], 0.97)
+
+    def test_controls_keep_withdrawing_earlier_requests(self):
+        for text, kind, reason in (
+            ("cancel both pending requests", "stop", "decision"),
+            ("cancel that", "stop", "decision"),
+            ("cancel", "stop", "stop-phrase"),
+            ("pause", "stop", "decision"),
+            ("stop", "stop", "stop-phrase"),
+            ("stop talking", "stop", "decision"),
+            ("stop your reply", "stop", "decision"),
+            ("stop the playback", "stop", "decision"),
+            ("never mind", "stop", "stop-phrase"),
+            ("goodbye", "disengage", "decision"),
+            ("bye", "disengage", "decision"),
+            ("that's all, thanks", "disengage", "decision"),
+            ("Jarvis, stop", "stop", "decision"),
+            ("stop the timer, then stop talking", "stop", "decision"),
+            ("write a goodbye message. Goodbye", "disengage", "decision"),
+        ):
+            with self.subTest(text=text):
+                self.start(addressing=Addressing.from_names(["Jarvis"]))
+                (prior,) = self.of(
+                    self.deliver(turn("earlier", 0, 800, "Read the chart.")), "request"
+                )
+                events = self.deliver(turn("control", 1000, 1800, text), dismissal=(kind, 0.97))
+                self.assertEqual(self.of(events, "request"), [])
+                (dismiss,) = self.of(events, "dismiss")
+                self.assertEqual(dismiss["reason"], reason)
+                self.assertEqual(dismiss["withdrawn_request_ids"], [prior["request_id"]])
+
+    def test_configured_stop_phrase_takes_precedence_over_task_words(self):
+        self.start(
+            priority=ConfiguredPriorityProvider(
+                SpeakerPriority(owners=("Speaker A",), stop_phrases=("stop the timer",))
+            )
+        )
+        events = self.deliver(turn("control", 0, 800, "Stop the timer."), dismissal=("stop", 0.97))
+        self.assertEqual([e["type"] for e in events], ["transcript", "dismiss", "attention"])
+        self.assertEqual(events[1]["reason"], "stop-phrase")
+        self.assertEqual(events[2]["decision"]["dismissal"], "stop")
+
+    def test_media_task_keeps_playback_dismissal(self):
+        for text, playback in (
+            ("stop the music", "active"),
+            ("Haili, pause the movie", "ended"),
+            ("turn off the video", "evicted"),
+        ):
+            with self.subTest(text=text, playback=playback):
+                self.start(
+                    priority=ConfiguredPriorityProvider(SpeakerPriority(owners=("Speaker A",))),
+                    conversation=Conversation(),
+                )
+                self.events.media(True)
+                self.events.reply("started", 1000)
+                current = turn("control", 1200, 2000, text)
+                self.events.transcript(current, 2000)
+                now = 2000
+                if playback != "active":
+                    self.events.reply("ended", 2200)
+                    now = 2200
+                if playback == "evicted":
+                    for at in range(3000, 11000, 1000):
+                        self.events.reply("started", at)
+                        now = at + 100
+                        self.events.reply("ended", now)
+                self.events.decision(decision(current, dismissal=("stop", 0.97)), now)
+                output = self.events.drain()
+                self.assertEqual(
+                    [e["type"] for e in output], ["transcript", "attention", "dismiss"]
+                )
+                self.assertEqual(output[1]["decision"]["dismissal"], "stop")
+                self.assertIn("playback", output[2]["scope"])
+                self.assertEqual(output[2]["withdrawn_request_ids"], [])
+
+    def test_booking_task_keeps_owner_withdrawal(self):
+        for pending in (False, True):
+            with self.subTest(pending=pending):
+                self.start(
+                    priority=ConfiguredPriorityProvider(SpeakerPriority(owners=("Speaker A",)))
+                )
+                booking = turn("booking", 0, 900, "Book the table for Tuesday.")
+                self.events.transcript(booking, 900)
+                if not pending:
+                    self.events.decision(decision(booking), 1000)
+                self.events.drain()
+                output = self.deliver(
+                    turn("cancel", 1200, 2000, "cancel the booking"), dismissal=("stop", 0.97)
+                )
+                self.assertEqual(
+                    [e["type"] for e in output], ["transcript", "attention", "dismiss"]
+                )
+                if pending:
+                    self.events.decision(decision(booking), 2200)
+                    output = self.events.drain()
+                    self.assertEqual([e["type"] for e in output], ["attention", "dismiss"])
+                    self.assertEqual(output[-1]["scope"], ["pending_request"])
+                self.assertEqual(output[-1]["withdrawn_request_ids"], ["dismissal-test:booking"])
+
+    def test_vocative_tail_preserves_configured_controls(self):
+        for kind in ("stop", "disengage"):
+            with self.subTest(kind=kind):
+                settings = (
+                    {
+                        "priority": ConfiguredPriorityProvider(
+                            SpeakerPriority(owners=("Speaker A",), stop_phrases=("stop the timer",))
+                        )
+                    }
+                    if kind == "stop"
+                    else {"conversation": Conversation(closing_phrases=("stop the timer",))}
+                )
+                self.start(**settings)
+                output = self.deliver(
+                    turn("control", 0, 900, "Haili, stop the timer"), dismissal=(kind, 0.97)
+                )
+                self.assertEqual(
+                    [e["type"] for e in output], ["transcript", "attention", "dismiss"]
+                )
+                self.assertEqual(output[1]["decision"]["dismissal"], kind)
+                self.assertEqual(output[2]["reason"], "decision")
+
+    def test_vocative_does_not_discard_a_preceding_control(self):
+        names = Addressing.from_names(["Haili"], {"Haili": ["Stop", "Haili Bot"]})
+        for text, kind in (
+            ("Thanks.\nHaili, stop the timer", "disengage"),
+            ("Thanks, Haili, stop the timer", "disengage"),
+            ("Stop, stop the timer", "stop"),
+            ("Haili. Bot, stop the timer", "stop"),
+        ):
+            with self.subTest(text=text):
+                self.start(addressing=names, conversation=Conversation(closing_phrases=("thanks",)))
+                output = self.deliver(turn("control", 0, 900, text), dismissal=(kind, 0.97))
+                self.assertEqual(
+                    [e["type"] for e in output], ["transcript", "attention", "dismiss"]
+                )
+                self.assertEqual(output[1]["decision"]["dismissal"], kind)
+
+    def test_task_vocative_colon_and_typographic_apostrophes(self):
+        for text in (
+            "cancel my doctor's appointment",
+            "cancel my doctor’s appointment",
+            "cancel my doctorʼs appointment",
+            "Haili, cancel my doctor’s appointment",
+            "Haili: cancel my doctor's appointment",
+            "Haili: stop the timer",
+        ):
+            with self.subTest(text=text):
+                self.start()
+                output = self.deliver(turn("task", 0, 900, text), dismissal=("stop", 0.97))
+                self.assertEqual(
+                    [e["type"] for e in output], ["transcript", "attention", "request"]
+                )
+                self.assertEqual(output[-1]["turn"]["text"], text)
+
+    def test_goodbye_task_keeps_dismissal_after_another_speakers_request(self):
+        self.start()
+        self.deliver(turn("earlier", 0, 800, "Read the chart.", speaker="Speaker B"))
+        output = self.deliver(
+            turn("control", 1000, 1800, "write a goodbye message"), dismissal=("disengage", 0.97)
+        )
+        self.assertEqual([e["type"] for e in output], ["transcript", "attention", "dismiss"])
+        self.assertEqual(output[1]["decision"]["dismissal"], "disengage")
+        self.assertEqual(output[-1]["withdrawn_request_ids"], [])
+
+    def test_timer_task_keeps_dismissal_while_another_speakers_aside_is_undecided(self):
+        self.start()
+        aside = turn("aside", 0, 800, "That's fine over here.", speaker="Speaker B")
+        self.events.transcript(aside, 800)
+        self.events.drain()
+        output = self.deliver(
+            turn("control", 1000, 1800, "stop the timer"), dismissal=("stop", 0.97)
+        )
+        self.assertEqual([e["type"] for e in output], ["transcript", "attention", "dismiss"])
+        self.assertEqual(output[-1]["withdrawn_request_ids"], [])
+        self.events.decision(decision(aside, label="ignore", recipient="other"), 2000)
+        self.assertEqual([e["type"] for e in self.events.drain()], ["attention"])
+
+    def test_media_task_keeps_dismissal_with_only_an_open_reply_window(self):
+        self.start(self_voice=SelfVoiceConfig(enabled=True))
+        self.events.self_voice.reply_window("reply", 500, None, 0, 800)
+        output = self.deliver(
+            turn("control", 1000, 1800, "Haili, stop the music"), dismissal=("stop", 0.97)
+        )
+        self.assertEqual([e["type"] for e in output], ["transcript", "attention", "dismiss"])
+        self.assertEqual(output[1]["decision"]["dismissal"], "stop")
+        self.assertIn("playback", output[-1]["scope"])
+
+    def test_held_media_task_keeps_dismissal_after_eight_new_playback_starts(self):
+        self.start()
+        self.events.reply("started", 500)
+        self.events.reply("ended", 2000)
+        for at in range(3000, 11000, 1000):
+            self.events.reply("started", at)
+            self.events.reply("ended", at + 100)
+        held = turn("control", 1000, 1800, "Haili, stop the music")
+        self.events.transcript(held, 10100)
+        self.events.decision(decision(held, dismissal=("stop", 0.97)), 10100)
+        output = self.events.drain()
+        self.assertEqual([e["type"] for e in output], ["transcript", "attention", "dismiss"])
+        self.assertEqual(output[1]["decision"]["dismissal"], "stop")
+        self.assertIn("playback", output[-1]["scope"])
+
+    def test_timer_task_keeps_dismissal_after_playback_starts_later(self):
+        self.start()
+        current = turn("control", 1000, 1800, "stop the timer")
+        self.events.transcript(current, 1800)
+        self.events.reply("started", 2500)
+        self.events.reply("ended", 2700)
+        self.events.decision(decision(current, dismissal=("stop", 0.97)), 3000)
+        output = self.events.drain()
+        self.assertEqual([e["type"] for e in output], ["transcript", "attention", "dismiss"])
+        self.assertEqual(output[1]["decision"]["dismissal"], "stop")
+
+    def test_timer_task_keeps_dismissal_with_a_pending_host_reply(self):
+        self.start(request_control=True)
+        (prior,) = self.of(self.deliver(turn("earlier", 0, 800, "Read the chart.")), "request")
+        self.assertTrue(
+            self.events.request_outcome(
+                {
+                    "version": 1,
+                    "session_id": "dismissal-test",
+                    "request_id": prior["request_id"],
+                    "state": "accepted",
+                },
+                1000,
+            )
+        )
+        self.events.drain()
+        start = 800 + WINDOW.window_ms + 1
+        output = self.deliver(
+            turn("control", start, start + 800, "stop the timer"), dismissal=("stop", 0.97)
+        )
+        self.assertEqual([e["type"] for e in output], ["transcript", "attention", "dismiss"])
+        self.assertEqual(output[-1]["withdrawn_request_ids"], [])
+
+    def test_original_curly_apostrophe_closing_takes_precedence(self):
+        for prefix in ("", "Haili, "):
+            with self.subTest(prefix=prefix):
+                self.start(
+                    conversation=Conversation(closing_phrases=("cancel my doctor s appointment",))
+                )
+                output = self.deliver(
+                    turn("control", 0, 900, prefix + "Cancel my doctor‘s appointment"),
+                    dismissal=("disengage", 0.97),
+                )
+                self.assertEqual(
+                    [e["type"] for e in output], ["transcript", "attention", "dismiss"]
+                )
+                self.assertEqual(output[1]["decision"]["dismissal"], "disengage")
+
+    def test_exact_dotted_configured_vocative_vetoes_idle_dismissal(self):
+        self.start(addressing=Addressing.from_names(["Haili.Bot"]))
+        output = self.deliver(
+            turn("task", 0, 900, "Haili.Bot, stop the timer"), dismissal=("stop", 0.97)
+        )
+        self.assertEqual([e["type"] for e in output], ["transcript", "attention", "request"])
+        self.assertEqual(output[1]["decision"]["dismissal"], "uncertain")
+
+    def test_punctuation_in_prefix_cannot_disguise_an_earlier_stop_as_a_name(self):
+        self.start(addressing=Addressing.from_names(["Stop Haili"]))
+        output = self.deliver(
+            turn("control", 0, 900, "Stop - Haili, cancel my booking"),
+            dismissal=("stop", 0.97),
+        )
+        self.assertEqual([e["type"] for e in output], ["transcript", "attention", "dismiss"])
+        self.assertEqual(output[1]["decision"]["dismissal"], "stop")
+
+    def test_undelimited_vocative_keeps_idle_dismissal(self):
+        self.start()
+        output = self.deliver(
+            turn("control", 0, 900, "Haili stop the timer"), dismissal=("stop", 0.97)
+        )
+        self.assertEqual([e["type"] for e in output], ["transcript", "attention", "dismiss"])
 
     def test_only_whole_named_handoff_forms_veto_decision_dismissals(self):
         names = Addressing.from_names(["Helper"], {"Helper": ["Aide"]})

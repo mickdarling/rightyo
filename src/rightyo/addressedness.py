@@ -18,8 +18,9 @@ It never forms a request on its own.
 
 `dismissal_shaped` is its counterpart for natural dismissals (#98): a short turn that
 sounds like "stop", "never mind" or "go away" is released at once instead of waiting for
-the merge or reply-wait hold. It only shortens the wait; whether the turn dismisses the
-assistant is the decision model's judgement (or the exact configured stop phrases).
+the merge or reply-wait hold. It only shortens the wait. The decision model and exact
+stop phrases supply dismissal evidence, and `ordinary_control_word_request` recognizes
+explicit task objects that disambiguate some model-judged dismissals (#351).
 """
 
 from __future__ import annotations
@@ -343,6 +344,29 @@ _GUEST_REQUEST_OPENERS = (
     | _OUTPUT_VERBS
     | frozenset("be describe display do draw introduce please".split())
 )
+
+# Match concrete task objects and preserve clause boundaries so a separate stop
+# or closing still reaches the dismissal path.
+_TASK_APOSTROPHES = str.maketrans("‘’‛ʼ＇", "'''''")
+_CONTROL_WORD_TASK = re.compile(
+    r"(?:please )?(?:(?:can|could|would|will) you (?:please )?)?"
+    r"(?:"
+    r"(?:cancel|stop|pause|turn off) (?:the|my|our) (?:timer|alarm|music|movie|video)"
+    r"|cancel (?:the|my|our) (?:meeting|(?:(?:dentist|dental|doctor's) )?appointment"
+    r"|subscription|reservation|flight|booking)"
+    r"|(?:turn|switch) off (?:the|my|our) (?:(?:kitchen|bedroom|living room) )?(?:lights?|fan)"
+    r"|(?:write|draft|compose|create) (?:a|the|my|our) (?:goodbye|good-bye|farewell) "
+    r"(?:message|note|email|letter|card|text)"
+    r")(?:,? (?:please|thanks))?[.!?]?"
+)
+
+
+def ordinary_control_word_request(text: str) -> bool:
+    """Match the whole English task after the caller checks configured controls."""
+    if any(char in text for char in LINE_BREAKS):
+        return False
+    normalized = " ".join(text.translate(_TASK_APOSTROPHES).casefold().split())
+    return _CONTROL_WORD_TASK.fullmatch(normalized) is not None
 
 
 def guest_address_tail(text: str) -> bool:

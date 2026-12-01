@@ -3,8 +3,10 @@
 import unittest
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from test_conversation import SESSION, decided, turn
+from test_dismissal import decision
 
 from rightyo.contracts import (
     Acknowledgement,
@@ -428,6 +430,124 @@ class AmbientGuestAddressTests(unittest.TestCase):
         self.events.decision(decided(pending_owner, "attend"), 7500)
         (request,) = (e for e in self.events.drain() if e["type"] == "request")
         self.assertEqual(request["request_id"], SESSION + ":older")
+
+    def test_guest_timer_task_follows_the_ordinary_guest_address_rule(self):
+        dismissal = Dismissal(window_ms=5000)
+        for text, addressed in (
+            ("Beacon, stop the timer", True),
+            ("Beacon: stop the timer", True),
+            ("stop the timer", False),
+        ):
+            with self.subTest(text=text):
+                self.start(dismissal=dismissal)
+                self.say("owner", 0, "Read the chart", context=[])
+                # Complete the reply and age out the request while the guest gate is active.
+                for state in ("accepted", "reply_ended"):
+                    self.events.request_outcome(
+                        {
+                            "version": 1,
+                            "session_id": SESSION,
+                            "request_id": SESSION + ":owner",
+                            "state": state,
+                        },
+                        1000,
+                    )
+                self.events.drain()
+                at = 1000 + dismissal.window_ms + 1
+                guest = replace(
+                    turn("timer", at, at + 1000, text, GUEST, provenance="diarization-timeline"),
+                    word_attribution=WordAttribution(len(text.split()), 0, frozenset({GUEST})),
+                )
+                self.events.transcript(guest, guest.end_ms)
+                event = decided(guest, "attend")
+                self.events.decision(
+                    replace(
+                        event,
+                        decision=replace(
+                            event.decision,
+                            dismissal="stop",
+                            dismissal_choice="stop",
+                            dismissal_confidence=0.97,
+                        ),
+                    ),
+                    guest.end_ms,
+                )
+                output = self.events.drain()
+                expected = ["transcript", "attention"] + (["request"] if addressed else [])
+                self.assertEqual([e["type"] for e in output], expected)
+                attention = output[1]["decision"]
+                self.assertEqual(attention["role"], "participant")
+                self.assertEqual(attention.get("guest_unaddressed", False), not addressed)
+
+    def test_guest_timer_stop_withdraws_pending_request(self):
+        self.start(dismissal=Dismissal())
+        timer = turn(
+            "timer", 0, 1000, "Beacon, start a timer", GUEST, provenance="diarization-timeline"
+        )
+        timer = replace(timer, word_attribution=WordAttribution(4, 0, frozenset({GUEST})))
+        self.events.transcript(timer, 1000)
+        stop = turn(
+            "stop", 1500, 2500, "Beacon stop the timer", GUEST, provenance="diarization-timeline"
+        )
+        stop = replace(stop, word_attribution=WordAttribution(4, 0, frozenset({GUEST})))
+        self.events.transcript(stop, 2500)
+        self.events.decision(decision(stop, dismissal=("stop", 0.97)), 2500)
+        output = self.events.drain()
+        self.assertEqual(
+            [e["type"] for e in output], ["transcript", "transcript", "attention", "dismiss"]
+        )
+        self.assertEqual(output[-1]["scope"], ["playback"])
+        self.assertEqual(output[-1]["withdrawn_request_ids"], [])
+        self.events.decision(decided(timer, "attend"), 2600)
+        output = self.events.drain()
+        self.assertEqual([e["type"] for e in output], ["attention", "dismiss"])
+        self.assertEqual(output[-1]["scope"], ["pending_request"])
+        self.assertEqual(output[-1]["withdrawn_request_ids"], [SESSION + ":timer"])
+
+    def test_guest_dismissal_rechecks_binding_after_attention_gates(self):
+        self.start(dismissal=Dismissal())
+        self.say("booking", 0, "Beacon, book a table", speaker=GUEST, context=[])
+        current = replace(
+            turn(
+                "stop",
+                1500,
+                2500,
+                "Beacon, stop the timer",
+                GUEST,
+                provenance="diarization-timeline",
+            ),
+            word_attribution=WordAttribution(4, 0, frozenset({GUEST})),
+        )
+        self.events.transcript(current, 2500)
+        attention_blocked = self.events._attention_blocked
+
+        def rebind(*args):
+            self.bindings[GUEST] = ("bound", "other-guest")
+            return attention_blocked(*args)
+
+        with patch.object(self.events, "_attention_blocked", side_effect=rebind):
+            self.events.decision(decision(current, dismissal=("stop", 0.97)), 2500)
+        output = self.events.drain()
+        self.assertEqual([e["type"] for e in output], ["transcript", "attention", "dismiss"])
+        self.assertEqual(output[1]["decision"]["dismissal"], "stop")
+        self.assertEqual(output[-1]["scope"], ["playback"])
+        self.assertEqual(output[-1]["withdrawn_request_ids"], [])
+
+    def test_guest_switch_off_task_without_dismissal(self):
+        self.start()
+        text = "Beacon, switch off the lights"
+        current = replace(
+            turn("lights", 0, 1000, text, GUEST, provenance="diarization-timeline"),
+            word_attribution=WordAttribution(len(text.split()), 0, frozenset({GUEST})),
+        )
+        self.events.transcript(current, 1000)
+        self.events.decision(decided(current, "attend"), 1000)
+        output = self.events.drain()
+        self.assertEqual(
+            [event["type"] for event in output], ["transcript", "attention", "request"]
+        )
+        self.assertNotIn("dismissal", output[1]["decision"])
+        self.say("statement", 1500, "Beacon switched off the lights", speaker=GUEST)
 
     def test_guest_legacy_playback_prunes_queued_context_at_cutoff(self):
         for phase in ("started", "ended"):
