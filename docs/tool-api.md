@@ -1776,8 +1776,9 @@ A turn heard in privacy mode:
   role question either; no role is fixed for the speaker from it;
 - keeps no transcript: not in the publisher's or the controller's transcript memory, so it is
   never context for a later decision or request, and not even as a digest for duplicate
-  detection (only its utterance id, in a bounded list of the last 64, so it never spends
-  the session's 1,000-turn budget);
+  detection. Only the last 64 utterance IDs and end times are kept while private, plus
+  an end-time cutoff for feedback on older re-offers. This uses none of the session's
+  1,000-turn budget;
 - is matched once against the phrases below, and then dropped. Only a turn heard entirely
   since the mode last went on, while it is still on, is matched. A private turn released
   only after privacy has ended (held or finalized late) is dropped unmatched, whether
@@ -1800,17 +1801,30 @@ The only events a private turn can produce carry no words:
   "that's enough of that Jarvis I'm back" as one sentence, privacy stays on.
   The host decides whether to send the privacy-off control.
 
-  Privacy stays on if you ask "Jarvis, can you turn privacy off?", add extra words
-  after the phrase (apart from "now", "please" or "again"), or RightyO recognises
-  only part of the turn. A refused exit is silent today. Say the phrase again as a
-  statement. Visible feedback is tracked in [rightyo#353](https://github.com/mickdarling/rightyo/issues/353).
+  Privacy stays on if you ask "Jarvis, can you turn privacy off?", negate the command,
+  break the sentence between the name and phrase, add extra trailing words (apart from
+  "now", "please" or "again"), or RightyO recognises only part of the turn. These
+  near-misses receive no refusal feedback. That would
+  require scoring private audio that the exit matcher rejects before owner verification,
+  which is a separate owner decision. Say the phrase again as a statement.
 - **`action: "status"`**: anyone asked "what mode am I in", "are you recording" or "are
-  you listening", with or without the name. The host answers from its own state.
+  you listening", with or without the name. The same event gives refusal feedback only
+  when a complete named exit (including a valid split exit) passes the existing owner
+  checks and the final Silero/VAD availability probe then vetoes it. A name alone, a
+  failed owner check, a settled non-owner label, or host playback evidence prevents
+  refusal feedback. The playback veto includes sample-clock reply windows, end-only
+  reply reports with a 300 ms echo margin, and playback whose details were evicted.
+  The host answers from its own state and can play its existing privacy-status clip.
+  A dedicated `exit_refused` action with a reason would require a host release.
 
-When a turn matches both, the exit wins. Everything else produces nothing, and changes
-nothing: a stop phrase ("stop", "stop that", "stop listening", "stop recording"), named
-or not and from anyone, is a no-op, since nothing is playing or recording, and it never
-leaves privacy mode.
+When a turn matches both a successful exit and a status question, the exit wins.
+An ordinary status answer takes precedence over refusal feedback for the same attempt,
+including an answer already emitted on the first fragment of a split exit.
+Refusal feedback is limited to once per utterance and once per ten seconds measured
+on a monotonic clock at emission. The cooldown survives privacy toggles and resets at
+the start of a new session. A delayed turn can stay silent if its end time falls within
+the evicted history. A stop phrase ("stop", "stop that", "stop listening", "stop
+recording") is ignored in privacy.
 
 **Leaving privacy by voice requires enrollment.** Only the enrolled owner's voice, by
 live voiceprint identification (`speaker_id` with `"live": true` and `"roles": true`),
@@ -1826,8 +1840,8 @@ TV or another voice diarized into that slot would carry the label. Neither can a
 whose label is partly inferred (edge attribution, tail join, or a lone wake word joined
 to the next piece), nor one heard while the host reported its own playback (a `reply`
 from `started` to `ended`, with 300 ms either side), so the echo of a clip such as
-"Privacy off, I'm back" never counts. A named exit refused for any of these reasons is
-counted as `exit_refused` plus its content-free reason counter (below) and emits nothing.
+"Privacy off, I'm back" never counts. An exit refused after reaching the owner or VAD
+checks increments `exit_refused` and its content-free reason counter (below).
 A refused name-only fragment also increments `exit_name_refused` and the refusal counters;
 an exit phrase without a recent accepted name fragment increments `exit_unnamed`.
 Name-only fragments authenticate independently with the same isolated voice fallback as
@@ -2077,7 +2091,7 @@ is stopped as soon as it passes 2 MiB ("Local recognizer failed"); its stderr go
 null device. There is no debug dump. Logs carry
 fixed tokens and numbers only. An isolated scored exit may report
 `speaker_id exit_check score=N.NNN`, with no identity, label, words or timings.
-When privacy goes off, one stderr note reports
+Refusal reasons appear only when privacy goes off, in one stderr note:
 `privacy off: discarded=N exit=N exit_refused=N status=N failed=N exit_unnamed=N exit_name_refused=N exit_refused_inferred=N exit_refused_no_owner_check=N exit_refused_playback=N exit_refused_unlabelled=N exit_refused_unbound=N exit_refused_not_owner=N exit_refused_error=N exit_refused_voice_below_threshold=N exit_refused_voice_unavailable=N`.
 
 All keys, including zero counts, are printed in that fixed order, with the existing five
@@ -2097,7 +2111,9 @@ phrase or a split-name fragment falls back to that check:
 - `error`: the owner check or its diagnostic lookup raised; no exception text is logged.
 - `voice_below_threshold`: this turn was scored below the configured entry threshold.
 - `voice_unavailable`: no usable complete sentence, overlap, insufficient speech,
-  unavailable enrollment/model, queue busy/timeout, or a failed voice check.
+  unavailable enrollment/model, queue busy/timeout, a failed voice check, or a VAD veto.
+
+The aggregate `status` count includes ordinary status answers and refusal feedback.
 
 `exit_unnamed` counts an exit-phrase remainder without an accepted name fragment within
 the split window, including a missing, expired or previously refused name fragment. It
