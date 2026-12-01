@@ -65,7 +65,7 @@ class Span:
 
 
 class SelfVoice:
-    """One session. All accesses are serialized by the controller."""
+    """One session. The controller serializes updates and classification."""
 
     def __init__(self, config, *, track_spoken_replies=False):
         self.config = config
@@ -242,8 +242,10 @@ class SelfVoice:
 
     def playback_since(self, start):
         """Open windows and playback evidence at or after this stream time."""
-        return start <= self._playback_through or any(
-            window.end is None for window in self.windows.values()
+        # Deferred privacy feedback reads outside the controller lock. Scan a bounded
+        # snapshot and then read the watermark, which is set before a window is closed.
+        return any(window.end is None for window in self.windows.copy().values()) or (
+            start <= self._playback_through
         )
 
     def overlaps_spoken_reply(self, start, end):

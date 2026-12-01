@@ -12,6 +12,7 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from threading import RLock
+from time import monotonic
 
 from rightyo.addressedness import (
     LINE_BREAKS,
@@ -132,8 +133,8 @@ PRIVACY_FILLER = frozenset(
 )
 # A lone name fragment ("Jarvis,") and an exit said this soon after it are one named exit.
 PRIVACY_SPLIT_NAME_MS = 4000
-# Private turns already matched, by utterance id only, so a turn offered twice matches
-# once; bounded, and never part of the session's 1,000-turn `_seen` budget.
+PRIVACY_EXIT_FEEDBACK_SECONDS = 10
+# Recent matched private turn IDs and their end times, outside the 1,000-turn budget.
 MAX_PRIVATE_SEEN = 64
 # Duck-mode spans remembered per session; beyond this many the oldest two are merged into
 # one, which can only make more turns count as heard in duck mode. They are never pruned by
@@ -774,6 +775,7 @@ class _VoiceChecks:
     split: int | None
     exit: tuple[bool, str | None] = (False, "voice_unavailable")
     exit_origin: str | None = None
+    exit_feedback_eligible: bool = False  # carried only with an accepted split name
     defer_verification: bool = False
     binding: tuple | None = None
     entry: bool = False
@@ -965,8 +967,9 @@ class SpeechEvents:
         self._private_name_checks = None
         self._private_name_join = ""
         self._deferred_private_exit: _DeferredPrivateExit | None = None
-        # Utterance ids of private turns already matched (see MAX_PRIVATE_SEEN).
-        self._private_seen = deque(maxlen=MAX_PRIVATE_SEEN)
+        self._private_seen = {}
+        self._private_seen_through = -1
+        self._last_exit_feedback = float("-inf")
         # Whether `transcript` events may carry `role_source` this session: a live session
         # with privacy control and roles (see `start` and `_role_source`).
         self._role_sources = False
@@ -1238,6 +1241,8 @@ class SpeechEvents:
             self._clear_private_name()
             self._voice_generation += 1
             self._private_seen.clear()
+            self._private_seen_through = -1
+            self._last_exit_feedback = float("-inf")
             self._role_sources = duck and priority is not None
             self._duck_acks = duck
             self._priority = priority
@@ -1720,7 +1725,10 @@ class SpeechEvents:
                     and uid not in self._private_seen
                 ):
                     # Kept only while privacy is on; cleared at its end (#735 S-1).
-                    self._private_seen.append(uid)
+                    if len(self._private_seen) == MAX_PRIVATE_SEEN:
+                        evicted_end = self._private_seen.pop(next(iter(self._private_seen)))
+                        self._private_seen_through = max(self._private_seen_through, evicted_end)
+                    self._private_seen[uid] = turn.end_ms
                     self._private(
                         turn, inferred, voice_checks if checks_current else None, emission_clock
                     )
@@ -2275,6 +2283,7 @@ class SpeechEvents:
             if not on and self._duck:
                 # Ids of turns heard in privacy are kept only while it is on (#735 S-1).
                 self._private_seen.clear()
+                self._private_seen_through = -1
                 counts, self._private_counts = (
                     self._private_counts,
                     dict.fromkeys(self._private_counts, 0),
@@ -2296,7 +2305,8 @@ class SpeechEvents:
         """Match a turn heard in privacy against the local phrases, then drop it.
 
         Called with the lock held. Emits at most one content-free `privacy` event: "exit"
-        for a named exit by the enrolled owner (see `_may_exit`), or "status" for anyone.
+        for a named exit by the enrolled owner (see `_may_exit`), or "status" for a status
+        question or an owner-verified exit vetoed by the final VAD probe.
         Nothing else does anything: a stop phrase is a no-op, since nothing is playing or
         being recorded. A matcher failure counts and matches nothing; its exception, which
         might carry the words, never leaves here.
@@ -2315,10 +2325,10 @@ class SpeechEvents:
             self._private_counts["failed"] += 1
             self._clear_exit_audio()
         split, self._private_name_end = self._armed_name_end(), None
-        outcome = (
+        allowed, reason, feedback_owner = (
             self._revalidate_exit(checks, turn, inferred)
             if checks is not None and checks.split == split
-            else (False, "voice_unavailable")
+            else (False, "voice_unavailable", False)
         )
         self._voice_generation += 1
         # Only a turn heard entirely since the mode last went on, while it is still on, is
@@ -2326,6 +2336,7 @@ class SpeechEvents:
         # period and released late can never end this one, answer its status or be counted.
         remainder = "exit" not in kinds and "rest" in kinds and _completes_split(turn, split)
         named = "exit" in kinds or remainder
+        status = "status" in kinds
         join = None
         if not named and "name" in kinds:
             ending = turn.text.rstrip(" \t")
@@ -2350,14 +2361,13 @@ class SpeechEvents:
                 generation=self._voice_generation,
             )
             candidate = _DeferredPrivateExit(
-                ticket, self._duck_spans[-1], "status" in kinds, join, name, emission_clock
+                ticket, self._duck_spans[-1], status, join, name, emission_clock
             )
             self._deferred_private_exit = candidate
             turn.defer_exit(lambda at_ms: self._resolve_private_exit(candidate, at_ms))
             return
         if named:
             self._clear_exit_audio(turn)
-            allowed, reason = outcome
             if name is not None and not self._name_evidence_current(name):
                 allowed, reason = False, "voice_unavailable"
             self._clear_private_name()
@@ -2366,24 +2376,24 @@ class SpeechEvents:
                 return
             self._count_exit_refused(reason or "voice_unavailable")
         elif join is not None:
-            allowed, reason = outcome
             if allowed and turn.acoustic_span_ms is None:
-                self._arm_name(checks, join)
+                self._arm_name(checks, join, feedback_eligible=feedback_owner and not status)
             else:
                 self._private_counts["exit_name_refused"] += 1
                 self._count_exit_refused(reason or "voice_unavailable")
         elif "rest" in kinds:
             self._private_counts["exit_unnamed"] += 1
         self._clear_exit_audio(turn)
-        if "status" in kinds:
+        if status:
             self._emit_private_status()
 
-    def _arm_name(self, checks, join):
+    def _arm_name(self, checks, join, *, feedback_eligible):
         turn = checks.turn
         self._private_name_end = turn.acoustic_span_ms[1] if turn.acoustic_span_ms else turn.end_ms
         self._private_name_join = join
         self._private_name_checks = replace(
             checks,
+            exit_feedback_eligible=feedback_eligible,
             generation=self._voice_generation,
             turn=replace(turn, text="", exit_timings=(), exit_available=None, defer_exit=None),
         )
@@ -2450,9 +2460,10 @@ class SpeechEvents:
             if not self._active or not self._voice_checks_current(checks, turn, checks.inferred):
                 self._settle_private_exit(candidate, at_ms)
                 return
-            allowed, reason = self._revalidate_exit(checks, turn, checks.inferred)
+            allowed, reason, feedback_owner = self._revalidate_exit(checks, turn, checks.inferred)
             if name is not None and not self._name_evidence_current(name):
                 allowed, reason = False, "voice_unavailable"
+                feedback_owner = False
             self._clear_private_name()
             if allowed:
                 if join is None:
@@ -2460,15 +2471,52 @@ class SpeechEvents:
                     self._settle_private_exit(candidate, at_ms, exited=True)
                     self._emit_private_exit()
                     return
-                self._arm_name(checks, join)
+                self._arm_name(
+                    checks, join, feedback_eligible=feedback_owner and not candidate.status
+                )
             else:
                 if join is not None:
                     self._private_counts["exit_name_refused"] += 1
                 self._count_exit_refused(reason)
+                if (
+                    join is None
+                    and feedback_owner
+                    and (name is None or name.exit_feedback_eligible)
+                ):
+                    self._emit_exit_feedback(candidate, checks)
             self._settle_private_exit(candidate, at_ms)
+
+    def _emit_exit_feedback(self, candidate, checks):
+        turn = checks.turn
+        first = candidate.name.turn if candidate.name is not None else turn
+        start_ms = min(first.start_ms, (first.acoustic_span_ms or (first.start_ms,))[0])
+        end_ms = max(turn.end_ms, turn.acoustic_span_ms[1])
+        playback_through = self._playback_veto_through
+        if (
+            candidate.status
+            or self._deferred_private_exit is not candidate
+            or not self._voice_checks_current(checks, turn, checks.inferred)
+            or not self._in_current_privacy(turn)
+            or (turn.speaker_id is not None and not self._binding_unchanged(checks, turn))
+            or candidate.playback_excluded
+            or self._playback_scopes
+            # The watermark also covers end-only reports with no retained span.
+            or (playback_through >= 0 and start_ms <= playback_through + PLAYBACK_MARGIN_MS)
+            or self._playback_overlaps(start_ms, end_ms)
+            or (self.self_voice is not None and self.self_voice.playback_since(start_ms))
+            # Re-offers of finalized turns keep their audio times. Do not change
+            # matching or scoring when a turn is too old to dedupe its feedback.
+            or turn.end_ms <= self._private_seen_through
+        ):
+            return
+        now = monotonic()
+        if now - self._last_exit_feedback >= PRIVACY_EXIT_FEEDBACK_SECONDS:
+            self._emit_private_status()
+            self._last_exit_feedback = now
 
     def _revalidate_exit(self, checks, turn, inferred):
         outcome = checks.exit
+        feedback_owner = False
         if outcome[0]:
             allowed, reason = self._binding_exit_check(turn, inferred)
             if checks.exit_origin == "binding":
@@ -2479,6 +2527,16 @@ class SpeechEvents:
                     outcome = False, reason
             else:
                 outcome = False, "voice_unavailable"
+            # The refusal token groups a settled non-enrolled participant ("unknown")
+            # with unbound labels. The saved snapshot distinguishes them without
+            # another lookup. Feedback still checks that the snapshot is current.
+            unbound = False
+            if reason == "unbound" and checks.binding is not None:
+                _, binding = checks.binding[3]
+                unbound = binding is None or binding[0] == "insufficient"
+            feedback_owner = outcome[0] and (
+                allowed or unbound or (reason == "unlabelled" and turn.speaker_id is None)
+            )
         if outcome[0] and turn.acoustic_span_ms is not None:
             # The worker can die while the isolated owner check runs outside
             # the lock. Both the full exit and a split name need a live judge.
@@ -2486,7 +2544,8 @@ class SpeechEvents:
                 outcome = False, "voice_unavailable"
         if outcome[0] and not self._voice_checks_current(checks, turn, inferred):
             outcome = False, "voice_unavailable"
-        return outcome
+            feedback_owner = False
+        return (*outcome, feedback_owner)
 
     def _in_current_privacy(self, turn):
         """Whether `turn` was heard entirely since privacy last went on, and it is still on
@@ -4666,6 +4725,7 @@ class SpeechEvents:
             self._delivered.clear()
             self._withdrawn.clear()
             self._private_seen.clear()
+            self._private_seen_through = -1
             self._clear_private_name()
             self._deferred_private_exit = None
             self._voice_generation += 1
