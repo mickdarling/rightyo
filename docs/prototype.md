@@ -98,10 +98,20 @@ cool-down), with optional `window_ms`, `cooldown_ms`, `cooldown_min_confidence` 
 request and the `conversation` event, with optional `window_ms`,
 `follow_up_min_probability`, `closing_phrases`, `appendix_ms`, `require_cue`,
 `cue_min_attend`, `continuation_cue` and `cue_when_others_ms`; it is off when absent.
-With `cue_when_others_ms` on, while another voice is present, RightyO applies the meeting bar
-automatically: every request needs owner authority and the assistant's name, even a direct
-model `attend`. There are no follow-ups in this window; owner + name anywhere may promote
-abstention through the same meeting policy. Static cue shapes and waivers never bypass it.
+With `cue_when_others_ms` on, RightyO applies the meeting bar automatically when another
+voice is present, even on a direct model `attend`. With live speaker roles, the other
+turn must have enough strictly diarized words and its own completed voiceprint score
+below the owner binding threshold. If a qualifying earlier turn is still waiting for a
+score when the decision runs, the bar can hold speech back. A scoring attempt that finishes
+without a usable score supplies no evidence. Session-label roles still use the finalized
+speaker label and the duration and word minimums. The bar accepts a verified owner's
+strictly diarized opening name for attention. A missing opening span requires strict
+attribution of all retained words and a same-turn voiceprint that meets the owner's
+bind threshold and leads every other enrolled voice by at least 0.10. RightyO gives a
+queued same-turn score up to two seconds to finish. The usual owner-authority
+checks still govern stop, dismissal and override. There are no follow-ups in this
+window. Automatic promotion by name anywhere requires owner authority and settled
+presence evidence. Static cue shapes and waivers never bypass the bar.
 The opt-in `conversation.require_guest_address` replaces this automatic meeting bar in
 ambient listening. The voiceprint-bound owner can make unnamed requests and follow-ups
 at the usual probability floor. With another voice present, a low-scoring ambiguous

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 from test_conversation import SESSION, decided, turn
 from test_follow_up_cue import NAMES
+from test_presence_identity import Bindings
 
 from rightyo.contracts import (
     MAX_CONVERSATION_WINDOW_MS,
@@ -14,6 +15,7 @@ from rightyo.contracts import (
     Conversation,
     Dismissal,
     SpeakerPriority,
+    WordAttribution,
 )
 from rightyo.live_speaker_id import EnrolledRoles
 from rightyo.providers import ConfiguredPriorityProvider
@@ -74,6 +76,7 @@ class OthersCueTests(unittest.TestCase):
                 speaker=speaker,
                 provenance=provenance,
             )
+            second = replace(second, word_attribution=WordAttribution(3, 0, frozenset({speaker})))
             events.transcript(second, 2400, expect_decision=False)
         if (asked or continuation) and playback is None:
             # The person is heard before the reply and outside its echo margin, so the
@@ -223,11 +226,16 @@ class OthersCueTests(unittest.TestCase):
             def role_for(self, current):
                 return self.other_role if current.speaker_id == "Speaker B" else "owner"
 
+            def take_presence_score(self, label, utterance_id):
+                return True
+
         for role, count in (("owner", 2), ("trusted", 2), ("participant", 1)):
             roles = Roles()
             roles.other_role = role
             with self.subTest(role=role):
-                self.assertEqual(len(self.replay(priority=roles)[0]), count)
+                self.assertEqual(
+                    len(self.replay(priority=roles, provenance="diarization-timeline")[0]), count
+                )
 
     def test_later_voice_does_not_hide_prior_voice_from_a_pending_decision(self):
         _, _, events = self.replay(text="Jarvis, the blue folder")
@@ -308,7 +316,8 @@ class OthersCueTests(unittest.TestCase):
     def test_bound_owner_talking_to_a_participant_is_still_blocked(self):
         roles = EnrolledRoles(SpeakerPriority(owners=("owner",)))
         roles.source = SimpleNamespace(
-            binding=lambda label: ("bound", "owner" if label == "Speaker A" else "guest")
+            binding=lambda label: ("bound", "owner" if label == "Speaker A" else "guest"),
+            take_presence_score=lambda *_: True,
         )
         requests, notes, _ = self.replay(
             priority=roles, label="attend", attend=0.98, provenance="diarization-timeline"
@@ -329,6 +338,9 @@ class OthersCueTests(unittest.TestCase):
             def role_for(self, current):
                 return "participant" if current.speaker_id == "Speaker B" else "owner"
 
+            def take_presence_score(self, label, utterance_id):
+                return True
+
         for meeting in (False, True):
             with self.subTest(meeting=meeting):
                 requests, _, _ = self.replay(
@@ -338,6 +350,7 @@ class OthersCueTests(unittest.TestCase):
                     current_speaker=None,
                     priority=Roles(),
                     meeting=meeting,
+                    provenance="diarization-timeline",
                 )
                 self.assertEqual(len(requests), 1)
 
@@ -407,12 +420,15 @@ class OwnerVocativeBarTests(unittest.TestCase):
     """#292: authored words and fixed bindings, never live voice evidence."""
 
     def prepare(self, *, priority=None, meeting=False, media=False, ask_anywhere=True):
-        self.bindings = {"Speaker A": ("bound", "owner"), "Speaker B": ("bound", "guest")}
+        bindings = Bindings()
+        bindings.set("Speaker A", "bound", "owner")
+        bindings.set("Speaker B", "bound", "guest")
+        self.bindings = bindings.labels
         if priority is None:
             priority = EnrolledRoles(
                 SpeakerPriority(owners=("owner",), stop_phrases=("Jarvis stop",))
             )
-            priority.source = SimpleNamespace(binding=self.bindings.get)
+            priority.source = bindings
         self.notes = []
         self.events = SpeechEvents(report=self.notes.append)
         self.events.start(
@@ -433,8 +449,10 @@ class OwnerVocativeBarTests(unittest.TestCase):
             "Speaker B",
             provenance="diarization-timeline",
         )
+        guest = replace(guest, word_attribution=WordAttribution(5, 0, frozenset({"Speaker B"})))
         self.events.transcript(guest, 1000)
         self.events.decision(decided(guest, "attend"), 1000)
+        bindings.presence_scores["Speaker B", "guest"] = True
         owner = turn(
             "owner", 1000, 1200, "Jarvis, open the authored list", provenance="diarization-timeline"
         )
@@ -583,6 +601,23 @@ class OwnerVocativeBarTests(unittest.TestCase):
                     self.assertEqual(self.decide(label), [])
                     self.assertIs(self.evidence["others_present"], True)
                     self.assertIn(f"attention_blocked reason={reason}", self.notes)
+
+    def test_missing_head_with_inferred_words_never_uses_fallback(self):
+        self.prepare()
+        current = turn(
+            "current",
+            2000,
+            2900,
+            "Jarvis, open the authored folder",
+            provenance="diarization-timeline",
+        )
+        self.current = replace(
+            current, word_attribution=WordAttribution(4, 1, frozenset({"Speaker A"}))
+        )
+        self.events.transcript(self.current, 2900, inferred=True)
+        self.assertFalse(self.decide())
+        self.assertIn("attention_blocked reason=head_unknown", self.notes)
+        self.assertNotIn("attention_passed reason=owner_vocative_fallback", self.notes)
 
     def test_inferred_mid_sentence_name_stays_held(self):
         self.prepare()
@@ -760,7 +795,7 @@ class OthersPresentSnapshotTests(unittest.TestCase):
         events.transcript(current, 3800)
         events.drain()
         self.assertIn(current.utterance_id, events._pending)
-        self.assertIs(events._others_present(current), others)
+        self.assertIs(events._others_present_restrict(current), others)
         return events, current
 
     def assert_blocked(self, events, current, *, now=5000, reason="others_present"):
@@ -812,7 +847,7 @@ class OthersPresentSnapshotTests(unittest.TestCase):
                     if reset.endswith("cycle"):
                         events.meeting(False)
                         events.media(False)
-                self.assertIs(events._others_present(current), True)
+                self.assertIs(events._others_present_restrict(current), True)
                 self.assert_blocked(events, current)
 
     def test_existing_meeting_and_media_snapshots_keep_precedence_after_reset(self):
@@ -828,7 +863,7 @@ class OthersPresentSnapshotTests(unittest.TestCase):
                 events.forget_speakers(now_ms=4000)
                 evidence = self.assert_blocked(events, current, reason=reason)
                 self.assertNotIn("others_present", evidence)
-                self.assertIs(events._others_present(current), True)
+                self.assertIs(events._others_present_restrict(current), True)
 
     def test_reset_clears_history_for_new_turns_but_not_the_old_verdict(self):
         events, current = self.pending()
@@ -836,7 +871,7 @@ class OthersPresentSnapshotTests(unittest.TestCase):
         self.assert_blocked(events, current)
         fresh = turn("fresh", 6000, 6800, "The blue folder")
         events.transcript(fresh, 6800)
-        self.assertIs(events._others_present(fresh), False)
+        self.assertIs(events._others_present_restrict(fresh), False)
         events.decision(decided(fresh, "attend", attend=0.98), 6900)
         request = next(e for e in events.drain() if e["type"] == "request")
         self.assertNotIn("others_present", request["decision"])
@@ -849,7 +884,7 @@ class OthersPresentSnapshotTests(unittest.TestCase):
                     events.forget_speakers(now_ms=4000)
                 later = turn("later", 4000, 4800, "Lovely authored morning", speaker="Speaker B")
                 events.transcript(later, 4800, expect_decision=False)
-                self.assertIs(events._others_present(current), False)
+                self.assertIs(events._others_present_restrict(current), False)
                 events.decision(decided(current, "attend", attend=0.98), 5000)
                 request = next(e for e in events.drain() if e["type"] == "request")
                 self.assertNotIn("others_present", request["decision"])
@@ -897,7 +932,7 @@ class OthersPresentSnapshotTests(unittest.TestCase):
                     events.decision(decided(current, "attend", attend=0.98), 1000)
                 fresh = replace(current, session_id=session, start_ms=0, end_ms=800)
                 events.transcript(fresh, 800)
-                self.assertIs(events._others_present(fresh), False)
+                self.assertIs(events._others_present_restrict(fresh), False)
                 events.decision(decided(fresh, "attend", attend=0.98), 900)
                 request = next(e for e in events.drain() if e["type"] == "request")
                 self.assertNotIn("others_present", request["decision"])

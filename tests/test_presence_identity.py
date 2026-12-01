@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from test_conversation import SESSION, decided, turn
 
-from rightyo.contracts import Addressing, Conversation, SpeakerPriority
+from rightyo.contracts import Addressing, Conversation, SpeakerPriority, WordAttribution
 from rightyo.live_speaker_id import EnrolledRoles, PresenceBinding
 from rightyo.tool_events import SpeechEvents
 
@@ -18,6 +18,8 @@ class Bindings:
         self.revisions = {}
         self.self_labels = set()
         self.self_generation = object()
+        self.presence_scores = {}
+        self.owner_turns = set()
 
     def set(self, label, state, identity):
         if self.binding(label) == (state, identity):
@@ -45,6 +47,15 @@ class Bindings:
             self.self_generation,
         )
 
+    def take_presence_score(self, label, utterance_id, owners):
+        key = (label, utterance_id)
+        if self.presence_scores.get(key) == "pending":
+            return "pending"
+        return self.presence_scores.pop(key, None)
+
+    def matches_owner_turn(self, label, utterance_id, owner):
+        return (label, utterance_id) in self.owner_turns
+
 
 class PresenceIdentityTests(unittest.TestCase):
     def setUp(self):
@@ -63,7 +74,8 @@ class PresenceIdentityTests(unittest.TestCase):
             SESSION,
             priority=roles,
             addressing=self.address,
-            conversation=Conversation(cue_when_others_ms=120000),
+            conversation=Conversation(cue_when_others_ms=120000, follow_up_min_probability=0.35),
+            duck=True,
         )
         self.now = 0
 
@@ -77,6 +89,9 @@ class PresenceIdentityTests(unittest.TestCase):
         provenance="diarization-timeline",
         overlap=False,
         inferred=False,
+        strict=None,
+        scored=True,
+        text=None,
     ):
         tokens = ["x"] * words
         if named:
@@ -87,16 +102,26 @@ class PresenceIdentityTests(unittest.TestCase):
             f"u{start}",
             start,
             self.now,
-            " ".join(tokens),
+            text if text is not None else " ".join(tokens),
             label,
             provenance=provenance,
             overlap=overlap,
         )
+        words = len(current.text.split())
+        strict = words if strict is None else strict
+        current = replace(
+            current,
+            word_attribution=WordAttribution(
+                strict, words - strict, frozenset({label}) if strict else frozenset()
+            ),
+        )
+        if scored:
+            self.bindings.presence_scores[label, current.utterance_id] = True
         self.events.transcript(current, self.now, inferred=inferred)
         return current
 
-    def decide(self, current, label):
-        self.events.decision(decided(current, label), self.now)
+    def decide(self, current, label, attend=None):
+        self.events.decision(decided(current, label, attend=attend), self.now)
         return [event for event in self.events.drain() if event["type"] == "request"]
 
     def engage(self, state="tentative", identity="owner"):
@@ -108,17 +133,93 @@ class PresenceIdentityTests(unittest.TestCase):
     def test_prebinding_entries_clear_for_a_named_bound_split(self):
         self.engage()
         self.hear("C")
-        self.assertTrue(self.events._others_present(self.hear("C")))
+        self.assertTrue(self.events._others_present_restrict(self.hear("C")))
         self.bindings.set("C", "bound", "owner")
         current = self.hear("C", named=True, inferred=True)
-        self.assertFalse(self.events._others_present(current))
+        self.assertFalse(self.events._others_present_restrict(current))
         self.assertEqual(self.notes[-1], "attention_presence others_present=0 same_identity=2")
         self.assertFalse(self.decide(self.hear("C", named=True), "ignore"))
         self.assertTrue(self.decide(current, "uncertain"))
 
+    def test_unscored_filler_does_not_block_four_named_owner_requests(self):
+        self.engage("bound")
+        self.hear("B", words=12, strict=0, scored=False)
+        requested, presence = [], []
+        for _ in range(4):
+            current = self.hear("A", named=True, duration=800, inferred=True, words=4, strict=3)
+            presence.append(self.events._others_present_restrict(current))
+            requested.append(bool(self.decide(current, "attend", attend=0.98)))
+        self.assertEqual(requested, [True] * 4)
+        self.assertEqual(presence, [False] * 4)
+        self.assertEqual(list(self.events._cue_voices), [])
+
+    def test_unscored_owner_split_with_strict_words_is_not_presence(self):
+        self.engage("bound")
+        self.hear("split", words=5, scored=False)
+        current = self.hear("A")
+        self.assertFalse(self.events._others_present_restrict(current))
+        self.assertTrue(self.decide(current, "attend"))
+
+    def test_forget_keeps_only_settled_presence_for_a_pending_decision(self):
+        for settled in (True, False):
+            with self.subTest(settled=settled):
+                self.start_session()
+                guest = self.hear("B", scored=False)
+                key = (guest.speaker_id, guest.utterance_id)
+                self.bindings.presence_scores[key] = "pending"
+                current = self.hear("A", scored=False)
+                if settled:
+                    self.bindings.presence_scores[key] = True
+                self.events.forget_speakers(now_ms=self.now)
+                self.assertEqual(self.events._others_present_restrict(current), settled)
+                self.assertFalse(self.events._presence_checks)
+
+    def test_scored_filler_with_no_strict_words_or_mostly_inferred_is_not_presence(self):
+        for strict in (0, 3):
+            with self.subTest(strict=strict):
+                self.start_session()
+                self.engage("bound")
+                self.hear("B", words=12, strict=strict, inferred=True)
+                self.assertFalse(self.events._others_present_restrict(self.hear("A")))
+                self.assertEqual(list(self.events._cue_voices), [])
+
+    def test_scored_guest_blocks_uncued_owner_and_named_nonowners(self):
+        self.engage("bound")
+        self.bindings.set("B", "bound", "guest")
+        self.decide(self.hear("B"), "ignore")
+        for label, probability in (("uncertain", 0.37), ("attend", 0.96)):
+            with self.subTest(label=label):
+                current = self.hear("A", text="Use the blue folder")
+                self.assertTrue(self.events._others_present_restrict(current))
+                self.assertFalse(self.decide(current, label, attend=probability))
+        self.assertTrue(any("reason=no_cue_others attend=0.37" in note for note in self.notes))
+        for speaker in ("B", "unbound"):
+            named = self.hear(speaker, named=True, duration=800, scored=False)
+            self.assertTrue(self.events._others_present_restrict(named))
+            self.assertFalse(self.decide(named, "attend"))
+        self.assertNotIn("attention_passed reason=owner_vocative_fallback", self.notes)
+
+    def test_private_scored_turn_supplies_no_presence_or_vocative(self):
+        self.engage("bound")
+        self.events.duck(True, now_ms=self.now)
+        self.events.drain()
+        private = self.hear("B", named=True)
+        private_owner = self.hear("A", named=True)
+        self.assertFalse(self.events._others_present_restrict(private))
+        self.assertFalse(self.events._others_present_restrict(private_owner))
+        self.assertEqual(list(self.events._cue_voices), [])
+        self.assertFalse(self.events._diarized_heads)
+        self.assertFalse(self.events.drain())
+        self.events.duck(False, now_ms=self.now)
+        self.now += 1
+        current = self.hear("A")
+        self.assertFalse(self.events._others_present_restrict(current))
+        self.assertTrue(self.decide(current, "attend"))
+        self.assertNotIn("attention_passed reason=owner_vocative_fallback", self.notes)
+
     def assert_held(self, label):
         current = self.hear(label)
-        self.assertTrue(self.events._others_present(current))
+        self.assertTrue(self.events._others_present_restrict(current))
         self.assertFalse(self.decide(current, "attend"))
 
     def test_guest_rebind_preserves_the_guest_entry(self):
@@ -202,9 +303,9 @@ class PresenceIdentityTests(unittest.TestCase):
         self.bindings.set("D", "bound", "owner")
         self.hear("C")
         pending = self.hear("D")
-        self.assertTrue(self.events._others_present(pending))
+        self.assertTrue(self.events._others_present_restrict(pending))
         self.bindings.set("C", "bound", "owner")
-        self.assertFalse(self.events._others_present(self.hear("D")))
+        self.assertFalse(self.events._others_present_restrict(self.hear("D")))
         self.assertFalse(self.decide(pending, "attend"))
 
     def test_tentative_turn_cannot_anchor_a_skip(self):
@@ -247,7 +348,7 @@ class PresenceIdentityTests(unittest.TestCase):
         self.bindings.set("C", "bound", "trusted")
         self.bindings.set("B", "bound", "trusted")
         current = self.hear("B")
-        self.assertFalse(self.events._others_present(current))
+        self.assertFalse(self.events._others_present_restrict(current))
         self.assertTrue(self.decide(current, "attend"))
 
     def test_unbound_guest_and_different_bound_identity_keep_the_bar(self):
@@ -259,12 +360,12 @@ class PresenceIdentityTests(unittest.TestCase):
                 self.bindings.set("B", state, "guest")
                 self.hear("B")
                 current = self.hear("A")
-                self.assertTrue(self.events._others_present(current))
+                self.assertTrue(self.events._others_present_restrict(current))
                 self.assertEqual(
                     self.notes[-1], "attention_presence others_present=1 same_identity=1"
                 )
                 self.assertFalse(self.decide(current, "attend"))
-        self.assertTrue(self.events._others_present(self.hear("B")))
+        self.assertTrue(self.events._others_present_restrict(self.hear("B")))
 
     def test_dropped_binding_counts_again_on_the_next_acceptance(self):
         for change in ("revision", "epoch"):
@@ -274,7 +375,7 @@ class PresenceIdentityTests(unittest.TestCase):
                 self.hear("C")
                 self.bindings.set("C", "bound", "owner")
                 pending = self.hear("A")
-                self.assertFalse(self.events._others_present(pending))
+                self.assertFalse(self.events._others_present_restrict(pending))
                 if change == "epoch":
                     self.bindings.epoch += 1
                     self.bindings.labels.clear()
@@ -283,16 +384,16 @@ class PresenceIdentityTests(unittest.TestCase):
                     self.bindings.set("C", "bound", "owner")
                 else:
                     self.bindings.set("C", "unknown", "owner")
-                self.assertTrue(self.events._others_present(self.hear("A")))
-                self.assertFalse(self.events._others_present(pending))
+                self.assertTrue(self.events._others_present_restrict(self.hear("A")))
+                self.assertFalse(self.events._others_present_restrict(pending))
 
-    def test_overlapping_or_non_timeline_history_keeps_the_bar(self):
+    def test_overlapping_or_non_timeline_turns_supply_no_evidence(self):
         self.engage("bound")
         self.hear("B", overlap=True)
         self.hear("C", provenance="authored-fixture")
         self.bindings.set("B", "bound", "owner")
         self.bindings.set("C", "bound", "owner")
-        self.assertTrue(self.events._others_present(self.hear("A")))
+        self.assertFalse(self.events._others_present_restrict(self.hear("A")))
         self.assertFalse(any("same_identity=" in note for note in self.notes))
 
     def test_revision_change_during_comparison_keeps_the_bar(self):
@@ -309,7 +410,7 @@ class PresenceIdentityTests(unittest.TestCase):
             return before
 
         self.bindings.presence_snapshot = changing
-        self.assertTrue(self.events._others_present(self.hear("A")))
+        self.assertTrue(self.events._others_present_restrict(self.hear("A")))
 
     def test_presence_minimums_and_playback_still_exclude_guest_entries(self):
         self.engage("bound")
@@ -320,5 +421,5 @@ class PresenceIdentityTests(unittest.TestCase):
         self.events.reply("started", self.now)
         self.hear("B")
         self.events.reply("ended", self.now)
-        self.assertFalse(self.events._others_present(self.hear("A")))
+        self.assertFalse(self.events._others_present_restrict(self.hear("A")))
         self.assertEqual(self.notes[-1], "attention_presence others_present=0 same_identity=1")

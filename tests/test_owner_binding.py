@@ -13,7 +13,7 @@ from test_dismissal import decision as dismissal_decision
 from test_enrolled_roles import OWNER_ID, SESSION, decided, turn
 from test_live_speaker_id import ENTRIES, Harness, ScriptedEmbedder, settings, tone, wait_for
 
-from rightyo.contracts import Addressing, ContractError, Conversation, Dismissal
+from rightyo.contracts import Addressing, ContractError, Conversation, Dismissal, WordAttribution
 from rightyo.enroll import cosine
 from rightyo.live_speaker_id import EnrolledRoles
 from rightyo.memory import TranscriptMemory
@@ -44,7 +44,7 @@ class PresenceSubstanceTests(unittest.TestCase):
                 events.transcript(other, duration, expect_decision=False)
                 owner = turn("owner", 2000, 3500, "Jarvis, check the authored list")
                 events.transcript(owner, 3500)
-                self.assertEqual(events._others_present(owner), present)
+                self.assertEqual(events._others_present_restrict(owner), present)
 
     def test_presence_config_validation_and_round_trip(self):
         self.assertEqual(
@@ -361,30 +361,38 @@ class BaseBindingPublicationTests(unittest.TestCase):
     def test_first_bind_attends_without_changing_presence_or_owner_authority(self):
         for single in (False, True):
             with self.subTest(single=single):
-                c, e, h = self.arrange(threshold=0.7 if single else None)
+                c, e, h = self.arrange(threshold=0.7 if single else None, scores=(0.15, 0.8, 0.8))
                 other = replace(self.sample(0, end=1000), speaker_id="other")
                 e.transcript(other, 1000)
                 e.decision(decided(other), 1000)
-                witness = replace(self.sample(3, 1000, 2000), speaker_id="third")
-                e.transcript(witness, 2000, expect_decision=False)
+                witness = replace(
+                    self.sample(3, 1000, 2000),
+                    speaker_id="third",
+                    word_attribution=WordAttribution(3, 0, frozenset({"third"})),
+                )
+                h.shadow.audio(bytes(1000 * 32))
+                self.publish(c, h, witness)
+                wait_for(lambda: h.shadow.scored == 1)
                 e.drain()
-                h.shadow.audio(bytes(2000 * 32))
                 if not single:
                     first = self.sample(1, 2000, 3500)
                     self.publish(c, h, first)
-                    wait_for(lambda: h.shadow.scored == 1)
+                    wait_for(lambda: h.shadow.scored == 2)
                     self.assertEqual(h.shadow.binding(first.speaker_id)[0], "tentative")
                     e.drain()
                 start = 2000 if single else 3500
                 current = self.sample(2, start, start + 1500)
+                current = replace(
+                    current, word_attribution=WordAttribution(3, 0, frozenset({current.speaker_id}))
+                )
                 self.publish(c, h, current)
                 transcript = self.transcript(e)
                 self.assertEqual(transcript["turn"]["role"], "unknown")
                 self.assertNotIn("role_source", transcript)
                 wait_for(lambda: h.shadow.binding(current.speaker_id) == ("bound", "owner"))
                 history = list(e._cue_voices)
-                self.assertEqual(history[-1][:2], (current.end_ms, current.speaker_id))
-                self.assertTrue(e._others_present(current))
+                self.assertEqual([entry[:2] for entry in history], [(2000, "third")])
+                self.assertTrue(e._others_present_restrict(current))
                 output = self.decision(
                     e,
                     current,
@@ -402,10 +410,168 @@ class BaseBindingPublicationTests(unittest.TestCase):
                 self.assertIn(SESSION + ":" + other.utterance_id, e._open)
                 self.assertIn(SESSION + ":" + current.utterance_id, e._open)
                 self.assertEqual(e._engaged["role"], "unknown")
+                probe = self.sample(4, current.end_ms, current.end_ms + 300)
+                e.transcript(probe, probe.end_ms, expect_decision=False)
                 self.assertEqual(list(e._cue_voices), history)
-                self.assertTrue(e._others_present(current))
+                self.assertTrue(e._others_present_restrict(current))
                 note = "attention_promoted reason=named_owner" if single else "attention_decision"
                 self.assertIn(note + " role_at=receipt", h.lines)
+
+    def test_pending_presence_resolves_by_decision_with_this_turns_score(self):
+        for score, distinct in ((0.25, True), (0.8, False)):
+            with self.subTest(score=score):
+                gate = threading.Event()
+                c, e, h = self.arrange(scores=(score,), gate=gate)
+                guest = replace(
+                    turn("guest", 0, 1500, "This is authored speech", "Speaker B"),
+                    word_attribution=WordAttribution(4, 0, frozenset({"Speaker B"})),
+                )
+                self.publish(c, h, guest)
+                self.assertEqual(self.transcript(e)["turn"]["role"], "unknown")
+                pending = self.sample(1, 1500, 1700)
+                e.transcript(pending, pending.end_ms)
+                gate.set()
+                wait_for(lambda: h.shadow.scored == 1)
+                probe = self.sample(2, 1700, 1900)
+                e.transcript(probe, probe.end_ms)
+                self.assertEqual(e._others_present_restrict(probe), distinct)
+                e.decision(decided(pending, "ignore"), probe.end_ms)
+                self.assertEqual(e._others_present_restrict(pending), distinct)
+
+    def test_pending_owner_split_cannot_enable_ask_anywhere(self):
+        for state, score, requested in (("pending", 0.8, False), ("settled", 0.25, True)):
+            with self.subTest(state=state):
+                pending = state == "pending"
+                scores = (1, 1, score) if pending else (1, score)
+                c, e, h = self.arrange(threshold=0.7, scores=scores)
+                e._meeting_ask_anywhere = True
+                self.publish(c, h, self.sample(0))
+                wait_for(lambda: h.shadow.scored == 1)
+                if pending:
+                    # The split label gets its owner binding from an earlier, shorter
+                    # turn after this presence candidate was published as unknown.
+                    earlier, split_gate = threading.Event(), threading.Event()
+                    self.addCleanup(earlier.set)
+                    self.addCleanup(split_gate.set)
+                    embed = h.embedder.embed
+
+                    def score_turn(pcm):
+                        gate = earlier if h.embedder.calls == 1 else split_gate
+                        gate.wait(5)
+                        return embed(pcm)
+
+                    h.embedder.embed = score_turn
+                    self.publish(c, h, turn("earlier", 1500, 3000, "Okay", "Speaker B"))
+                start = 3000 if pending else 1500
+                split = replace(
+                    turn("split", start, start + 1500, "This is authored speech", "Speaker B"),
+                    word_attribution=WordAttribution(4, 0, frozenset({"Speaker B"})),
+                )
+                self.publish(c, h, split)
+                if pending:
+                    earlier.set()
+                wait_for(lambda: h.shadow.scored == 2)
+                if pending:
+                    self.assertEqual(h.shadow.binding("Speaker B"), ("bound", "owner"))
+                current = turn(
+                    "side-talk", split.end_ms, split.end_ms + 500, "I told Jarvis about the folder"
+                )
+                e.transcript(current, current.end_ms)
+                e.decision(decided(current, "uncertain", "other_human"), current.end_ms)
+                output = e.drain()
+                self.assertEqual(any(event["type"] == "request" for event in output), requested)
+                attention = next(
+                    event["decision"] for event in output if event["type"] == "attention"
+                )
+                self.assertEqual(
+                    attention["recipient_kind"], "system" if requested else "other_human"
+                )
+
+    def test_guest_presence_blocks_both_safety_cases_in_both_score_orders(self):
+        for timing in ("before", "after", "in_flight", "queued"):
+            for label, probability in (("uncertain", 0.37), ("attend", 0.96)):
+                with self.subTest(timing=timing, label=label):
+                    self.check_guest_presence(timing, label, probability)
+
+    def test_pending_guest_still_allows_verified_owner_vocative(self):
+        self.check_guest_presence("in_flight", "attend", 0.96, named=True)
+
+    def check_guest_presence(self, timing, label, probability, *, named=False):
+        gate = threading.Event()
+        gate.set()
+        c, e, h = self.arrange(threshold=0.7, scores=(1, 1, 0.25), gate=gate)
+        e._conversation = replace(e._conversation, follow_up_min_probability=0.35)
+        initial = self.sample(0)
+        self.publish(c, h, initial)
+        wait_for(lambda: h.shadow.scored == 1)
+        if label == "uncertain":
+            e.decision(decided(initial), initial.end_ms)
+            self.assertTrue(any(event["type"] == "request" for event in e.drain()))
+        else:
+            self.assertIsNone(e._engaged)
+        if timing == "queued":
+            gate.clear()
+        # This owner turn keeps the worker busy without qualifying for presence.
+        blocker = turn("blocker", 1500, 3000, "Okay")
+        self.publish(c, h, blocker)
+        wait_for(lambda: h.embedder.calls == 2)
+        if timing != "queued":
+            wait_for(lambda: h.shadow.scored == 2)
+            gate.clear()
+        guest = replace(
+            turn("guest", 3000, 4500, "This is authored speech", "Speaker B"),
+            word_attribution=WordAttribution(4, 0, frozenset({"Speaker B"})),
+        )
+        self.publish(c, h, guest)
+        if timing != "queued":
+            wait_for(lambda: h.embedder.calls == 3)
+        if timing == "before":
+            gate.set()
+            wait_for(lambda: h.shadow.scored == 3)
+        text = "Jarvis, use the blue folder" if named else "Use the blue folder"
+        current = turn("probe", 4500, 5000, text)
+        e.transcript(current, current.end_ms, inferred=named, diarized_head=len(text))
+        if timing == "after":
+            gate.set()
+            wait_for(lambda: h.shadow.scored == 3)
+        e.decision(decided(current, label, attend=probability, confidence=probability), 5000)
+        output = e.drain()
+        self.assertEqual(
+            any(event["type"] == "request" for event in output),
+            named,
+            f"unexpected dispatch outcome with {timing} guest score at attend {probability}",
+        )
+        if named:
+            self.assertIn("attention_passed reason=owner_vocative", h.lines)
+        elif label == "uncertain":
+            self.assertTrue(any("reason=no_cue_others attend=0.37" in line for line in h.lines))
+        else:
+            self.assertIn("attention_blocked reason=others_present role_at=accept", h.lines)
+
+    def test_unscored_turn_cannot_reuse_another_turns_score_for_its_label(self):
+        gate = threading.Event()
+        gate.set()
+        c, e, h = self.arrange(scores=(0.25, 1.0), gate=gate)
+        scored = turn("scored", 0, 1500, "Authored speech", "Speaker B")
+        self.publish(c, h, scored)  # Fails the word minimum even with a real score.
+        wait_for(lambda: h.shadow.scored == 1)
+        gate.clear()
+        self.publish(c, h, turn("blocker", 1500, 3000, "Okay"))
+        wait_for(lambda: h.embedder.calls == 2)
+        short = replace(
+            turn("short", 3000, 4200, "This is authored speech", "Speaker B"),
+            word_attribution=WordAttribution(4, 0, frozenset({"Speaker B"})),
+        )
+        h.shadow.audio(tone(0.2) + bytes(1000 * 32))
+        c._turn_spans[short.utterance_id] = ((3000, 3200),)
+        c._turn(c._generation, queue.Queue(), TranscriptMemory(), h.shadow, short)
+        probe = self.sample(3, 4200, 4400)
+        e.transcript(probe, probe.end_ms)
+        gate.set()
+        wait_for(lambda: h.shadow.short == 1 and h.shadow._foreground_jobs == 0)
+        e.decision(decided(probe), probe.end_ms)
+        self.assertFalse(e._others_present_restrict(probe))
+        self.assertEqual(list(e._cue_voices), [])
 
     def check_binding_decision(self, scores, entries, threshold, *, rule, owner_score, receipt):
         c, e, h = self.arrange(

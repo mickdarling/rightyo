@@ -435,6 +435,22 @@ class ShadowTests(unittest.TestCase):
         self.assertTrue(embedder.closed)
         self.assertNotIn("/private/path", "\n".join(harness.lines))
 
+    def test_worker_failure_preserves_completed_presence_scores(self):
+        harness = Harness(
+            ScriptedEmbedder([unit(0, 1, 0)] * 2, fail_on=3), config=settings(roles=True)
+        )
+        harness.shadow.start()
+        self.addCleanup(harness.shadow.close)
+        harness.speak(1.5)
+        harness.speak(1.5, "Speaker B")
+        harness.speak(1.5, "Speaker C")
+        wait_for(lambda: not harness.shadow.active)
+        self.assertEqual(harness.shadow.scored, 2)
+        self.assertIs(harness.shadow.take_presence_score("Speaker A", "live-0", ("owner",)), True)
+        self.assertIsNone(harness.shadow.take_presence_score("Speaker C", "live-3000", ("owner",)))
+        harness.shadow.forget()
+        self.assertIsNone(harness.shadow.take_presence_score("Speaker B", "live-1500", ("owner",)))
+
     def test_a_model_that_cannot_start_disables_cleanly(self):
         harness = Harness(RuntimeError("synthetic start failure"))
         harness.shadow.start()

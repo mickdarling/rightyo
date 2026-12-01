@@ -40,7 +40,7 @@ from rightyo.contracts import (
     name_key,
     speaker_role,
 )
-from rightyo.live_speaker_id import BYTES_PER_MS
+from rightyo.live_speaker_id import BYTES_PER_MS, PresenceBinding, PresenceScore
 from rightyo.memory import TranscriptMemory
 from rightyo.providers import ConfiguredPriorityProvider, ProviderError
 from rightyo.request_outcomes import TERMINAL, OutcomeApplied
@@ -721,6 +721,15 @@ def _audio_input(value):
     return dict(expected)
 
 
+@dataclass
+class _PresenceCandidate:
+    utterance_id: str
+    end_ms: int
+    label: str
+    binding: PresenceBinding | None
+    score: PresenceScore = "pending"
+
+
 @dataclass(frozen=True)
 class _VoiceChecks:
     """One turn's checks, valid only in the publisher/identity generation sampled."""
@@ -874,6 +883,8 @@ class SpeechEvents:
         # Eligible voice times, labels and entry-time timeline bindings (#283, #307). The
         # session accepts at most 1,000 turns, so this cannot discard qualifying history.
         self._cue_voices = deque(maxlen=1000)
+        self._pending_presence: dict[str, _PresenceCandidate] = {}
+        self._presence_checks: dict[str, list[_PresenceCandidate]] = {}
         # Stream time the latest reply ended with a question to the owner (#199), or None;
         # cleared when the next reply starts.
         self._asked_at = None
@@ -903,9 +914,9 @@ class SpeechEvents:
         # with the same acceptance-time snapshot and retention as media.
         self._meeting = False
         self._meeting_turns = {}
-        # Acceptance-time others-present verdicts, like meeting/media snapshots: id -> end.
-        # No speaker labels: pending decisions keep their bar across speaker resets.
+        # Frozen settled presence and pending-only restrictions: id -> turn end.
         self._others_turns = {}
+        self._pending_others_turns = {}
         # Privacy mode (internally duck, v3; hailing-station #735 S-1), set by the host: a
         # turn heard while it is on is never emitted, decided or kept, and is matched only
         # for the local exit and status phrases (see `duck`). Like media mode it outlasts
@@ -1092,7 +1103,10 @@ class SpeechEvents:
         self._last_request_was_guest = False
         self._legacy_echo_only = False
         self._cue_voices.clear()
+        self._pending_presence.clear()
+        self._presence_checks.clear()
         self._others_turns.clear()
+        self._pending_others_turns.clear()
         self._playbacks.clear()
         self._deferred_private_exit = None
         self._playback_scopes.clear()
@@ -1323,6 +1337,7 @@ class SpeechEvents:
                     if self._spoken_replies is not None:
                         self._spoken_replies.pending_owners.pop(key, None)
                     self._pending_guest_bindings.pop(key, None)
+                    self._presence_checks.pop(key, None)
                     ticket = self._pending_voiceprints.pop(key, None)
                     if ticket is not None:
                         ticket.cancel("no_turn_embedding")
@@ -1361,9 +1376,10 @@ class SpeechEvents:
             for key, end_ms in list(self._meeting_turns.items()):
                 if end_ms <= cutoff:
                     del self._meeting_turns[key]
-            for key, end_ms in list(self._others_turns.items()):
-                if end_ms <= cutoff:
-                    del self._others_turns[key]
+            for snapshots in (self._others_turns, self._pending_others_turns):
+                for key, end_ms in list(snapshots.items()):
+                    if end_ms <= cutoff:
+                        del snapshots[key]
             for key in list(self._superseded):
                 if key not in self._pending:
                     del self._superseded[key]
@@ -1621,7 +1637,8 @@ class SpeechEvents:
         """Emit one final turn; `inferred` marks a speaker label partly inferred (#137).
 
         `diarized_head` is the leading diarized run's character length in `turn.text`
-        (#292), internal only. Missing or invalid evidence fails closed at the new bar.
+        (#292), internal only. If it is unavailable, the attention bar can use strict
+        word attribution and the turn's own voiceprint for a currently bound owner.
 
         An inferred turn (edge-attributed words or a tail join) keeps its role for
         attention and precedence, but never exercises owner or trusted authority:
@@ -2553,8 +2570,10 @@ class SpeechEvents:
                 self._engaged["speaker_id"] if self._engaged is not None and self._active else None
             )
             self._cue_voices.clear()
-            # Per-turn attention snapshots deliberately survive: pending public turns
-            # must keep the bar they had when accepted, even with their labels forgotten.
+            self._pending_presence.clear()
+            # Keep settled per-turn verdicts, then drop the references to old labels.
+            for key in tuple(self._presence_checks):
+                self._decide_presence(self._pending[key][0], include_pending=False)
             self._roles.clear()
             self._request_outcomes.clear()
             self._request_outcome_ends.clear()
@@ -2661,16 +2680,26 @@ class SpeechEvents:
                 return "not_vocative"
             head = self._diarized_heads.get(turn.utterance_id)
             if head is None or head[0] != turn.end_ms:
+                words = turn.word_attribution
+                # A restart can replace the inferred words while the original inference
+                # flag still withholds authority. Only the retained words qualify here.
+                if (
+                    words is not None
+                    and words.strict_word_count > 0
+                    and words.inferred_word_count == 0
+                    and words.strict_speakers == {turn.speaker_id}
+                    and self._priority.matches_owner_turn(turn) is True
+                ):
+                    return "owner_vocative_fallback"
                 return "head_unknown"
             return "owner_vocative" if end <= head[1] else "name_inferred"
         except Exception:  # noqa: BLE001 - attribution failures never grant attention
             return "head_unknown"
 
-    def _attention_blocked(self, turn, authority, role=None):
+    def _attention_blocked(self, turn, authority, role):
         """The rejecting bar: explicit meeting, media, then automatic meeting, or None.
 
-        Every promotion (meeting's and #251's) goes through this, so no promotion attends
-        a turn that the provider-labeled attend gates would refuse.
+        Decide once so direct attends and both promotions use the same vocative verdict.
         """
         if self._meeting_blocks(turn, authority):
             return "meeting"
@@ -2678,7 +2707,7 @@ class SpeechEvents:
             return "media"
         if self._automatic_meeting(turn) and not self._meeting_attends(turn, authority):
             reason = self._owner_vocative_bar(turn, role)
-            passed = reason == "owner_vocative"
+            passed = reason in {"owner_vocative", "owner_vocative_fallback"}
             if role is not None and self._report is not None:
                 # The tool report sink adds `rightyo:` on stderr; no words or labels.
                 with contextlib.suppress(Exception):
@@ -2691,19 +2720,18 @@ class SpeechEvents:
         """Explicit or automatic meeting: owner + name anywhere beats only abstention,
         never ignore/another agent. Inferred labels carry no authority.
         Kept separate from #251's start-of-turn promotion; an attend needs no promotion.
-        No #292 role argument: ask-anywhere continues to require full owner authority.
+        The caller has already checked the shared attention bar.
         """
         mode = (
             "meeting"
             if self._meeting_for(turn)
-            else ("others_present" if self._others_present(turn) else None)
+            else ("others_present" if self._others_present_settled(turn) else None)
         )
         if (
             mode is not None
             and self._meeting_ask_anywhere
             and not self._duck
             and self._meeting_attends(turn, authority)
-            and self._attention_blocked(turn, authority) is None
             and decision.label == "uncertain"
             and evidence["label"] == "uncertain"
         ):
@@ -3335,7 +3363,7 @@ class SpeechEvents:
             return "courtesy", bar
         presence_cue = (
             conversation.require_guest_address
-            and self._others_present(turn)
+            and self._others_present_restrict(turn)
             and attend < ASIDE_CUE_BELOW_ATTEND
             and possible_aside(turn.text)
         )
@@ -3458,9 +3486,10 @@ class SpeechEvents:
         )
 
     def _hear_other_voice(self, turn, role):
-        """Record eligible history and snapshot this turn's presence bar (#283)."""
+        """Record scored speech and freeze the public turn's earlier presence candidates."""
         if self._conversation is None or not self._conversation.cue_when_others_ms:
             return
+        window = self._conversation.cue_when_others_ms
         speaker_id = self._engaged["speaker_id"] if self._engaged else turn.speaker_id
         timeline = turn.speaker_provenance == "diarization-timeline" and not turn.overlap
         if (
@@ -3470,12 +3499,33 @@ class SpeechEvents:
             and not (self._per_turn and role in {"owner", "trusted"})
             and not self._playback_overlaps(turn.start_ms, turn.end_ms)
         ):
-            snapshot = None
-            if timeline and self._per_turn:
+            words = turn.word_attribution
+            if not self._per_turn:
+                self._cue_voices.append((turn.end_ms, turn.speaker_id, None))
+            elif (
+                timeline
+                and words is not None
+                and words.strict_word_count >= self._conversation.presence_min_words
+                and words.strict_word_count > words.inferred_word_count
+                and words.strict_speakers == {turn.speaker_id}
+            ):
+                snapshot = None
                 with contextlib.suppress(Exception):
                     snapshot = self._priority.presence_entry(turn)
-            self._cue_voices.append((turn.end_ms, turn.speaker_id, snapshot))
-        window = self._conversation.cue_when_others_ms
+                self._pending_presence[turn.utterance_id] = _PresenceCandidate(
+                    turn.utterance_id, turn.end_ms, turn.speaker_id, snapshot
+                )
+        pending = []
+        for key, candidate in list(self._pending_presence.items()):
+            age = turn.start_ms - candidate.end_ms
+            if age > window:
+                del self._pending_presence[key]
+                continue
+            score = self._resolve_presence(candidate, just_accepted=key == turn.utterance_id)
+            if score == "pending" and candidate.label != speaker_id and 0 <= age <= window:
+                pending.append(candidate)
+        if pending and turn.utterance_id in self._pending:
+            self._presence_checks[turn.utterance_id] = pending
         candidates = [
             (speaker, snapshot)
             for at, speaker, snapshot in self._cue_voices
@@ -3500,8 +3550,43 @@ class SpeechEvents:
                     f"attention_presence others_present={int(others)} same_identity={same_identity}"
                 )
 
-    def _others_present(self, turn):
-        """The acceptance-time verdict, unaffected by later speech, modes or label resets."""
+    def _resolve_presence(self, candidate: _PresenceCandidate, *, just_accepted=False):
+        if candidate.score != "pending":
+            return candidate.score
+        score = None
+        key = candidate.utterance_id
+        with contextlib.suppress(Exception):
+            score = self._priority.take_presence_score(candidate.label, key)
+        if score == "pending" or (score is None and just_accepted):
+            # Normal live scoring is offered just after the transcript is published.
+            return "pending"
+        candidate.score = score
+        if self._pending_presence.get(key) is candidate:
+            del self._pending_presence[key]
+            if score is True:
+                self._cue_voices.append((candidate.end_ms, candidate.label, candidate.binding))
+        return score
+
+    def _decide_presence(self, turn, *, include_pending=True):
+        """Resolve only the earlier candidates frozen for this decision, without waiting."""
+        candidates = self._presence_checks.pop(turn.utterance_id, ())
+        key = turn.utterance_id
+        pending = False
+        for candidate in candidates:
+            score = self._resolve_presence(candidate)
+            if score is True:
+                self._others_turns[key] = turn.end_ms
+                return
+            pending |= score == "pending"
+        if include_pending and pending and key not in self._others_turns:
+            self._pending_others_turns[key] = turn.end_ms
+
+    def _others_present_restrict(self, turn):
+        """Prior settled presence or eligible scoring still pending at decision time."""
+        return self._others_present_settled(turn) or turn.utterance_id in self._pending_others_turns
+
+    def _others_present_settled(self, turn):
+        """Prior positive presence, including legacy evidence in session-label mode."""
         return turn.utterance_id in self._others_turns
 
     def _ambient_guest_policy(self, turn):
@@ -3643,7 +3728,7 @@ class SpeechEvents:
         )
 
     def _automatic_meeting(self, turn):
-        return self._others_present(turn) and not self._ambient_guest_policy(turn)
+        return self._others_present_restrict(turn) and not self._ambient_guest_policy(turn)
 
     def _answered(self, turn, decision, role):
         """Whether another person's answer withholds `turn` (#199): the pipeline saw a
@@ -3777,7 +3862,9 @@ class SpeechEvents:
                 owner = self._spoken_replies.pending_owners.pop(key, None)
             self._pending_bytes -= size
             if turn != event.turn:
+                self._presence_checks.pop(key, None)
                 raise ContractError("decision does not match the committed transcript")
+            self._decide_presence(turn)
             self._decided.add(key)
             heard = turn
             stale = key in self._label_stale
@@ -3913,10 +4000,12 @@ class SpeechEvents:
                 # Shared meeting/media/others-present bars apply to direct attends too.
                 # Like media, only an attend is relabeled:
                 # an abstention stays `uncertain` (unavailable evidence stays as documented,
-                # and it never ends a conversation), and both promotions re-check this bar.
+                # and it never ends a conversation). Both promotions reuse this verdict.
                 evidence["label"] = "ignore"
                 evidence[blocked] = True
-            elif unavailable is None and not stop and not dismissed and not guest:
+            elif (
+                blocked is None and unavailable is None and not stop and not dismissed and not guest
+            ):
                 self._meeting_promote(turn, attention_authority, event.decision, evidence)
             if self._answered(turn, event.decision, current):
                 # Another person answered this unnamed turn at once (#199): it is theirs. An
@@ -3937,7 +4026,6 @@ class SpeechEvents:
                 and _starts_named(turn.text, self._addressing)
             )
             if named_owner:
-                blocked = self._attention_blocked(turn, attention_authority, attention_role)
                 if blocked is not None:
                     # A promotion faces the same meeting and media gates as a provider-labeled
                     # attend; those gates relabel only an attend, so this check is the one
@@ -4478,7 +4566,10 @@ class SpeechEvents:
             self._discard_voiceprints()
             self._pending_bytes = 0
             self._cue_voices.clear()
+            self._pending_presence.clear()
+            self._presence_checks.clear()
             self._others_turns.clear()
+            self._pending_others_turns.clear()
             self._open.clear()
             self._legacy_requests.clear()
             self._legacy_playback_request = None
