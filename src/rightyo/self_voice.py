@@ -74,6 +74,7 @@ class SelfVoice:
         # authority, but cannot establish that a pending owner turn was playback-free.
         self.evicted_windows = deque(maxlen=MAX_WINDOWS if track_spoken_replies else 0)
         self.evicted_until = 0
+        self._playback_through = -1
         self.spans = []
         self.mixed_lost_until = 0
         self.empty_closes = deque(maxlen=MAX_WINDOWS)
@@ -138,6 +139,9 @@ class SelfVoice:
             for key, old in self.evicted_windows:
                 if key == reply and old.from_sample == from_sample and old.end is None:
                     old.end, old.tail = end, tail
+        # Keep a veto-only watermark even when this window is later discarded.
+        edge = start if end is None else max(start, end + tail)
+        self._playback_through = max(self._playback_through, edge)
         if end is not None and end + tail <= start:
             # Remember the explicit close without retaining an empty region.
             self.empty_closes.append(reply)
@@ -163,6 +167,10 @@ class SelfVoice:
             return
         if len(self.windows) == MAX_WINDOWS:
             oldest = next(iter(self.windows))
+            lost = self.windows[oldest]
+            self._playback_through = max(
+                self._playback_through, received, lost.region_end(lost.expires)
+            )
             if self.evicted_windows.maxlen:
                 if len(self.evicted_windows) == self.evicted_windows.maxlen:
                     _, lost = self.evicted_windows[0]
@@ -176,7 +184,12 @@ class SelfVoice:
     def self_echo(self, reply, start, end, kind, received):
         merged = self._insert(reply, start, end, kind, received)
         self.advance(received)
-        self._discard(set(self.spans[:-MAX_SPANS]))
+        if merged is not None:
+            self._playback_through = max(self._playback_through, merged.end)
+        evicted = self.spans[:-MAX_SPANS]
+        if evicted:
+            self._playback_through = max(self._playback_through, received)
+        self._discard(set(evicted))
         counts = self.kept if merged is not None and merged in self.spans else self.dropped
         counts[kind] = min(MAX_COUNT, counts[kind] + 1)
 
@@ -226,6 +239,12 @@ class SelfVoice:
 
     def overlaps_window(self, start, end, received):
         return any(w.start < end and start < w.region_end(received) for w in self.windows.values())
+
+    def playback_since(self, start):
+        """Open windows and playback evidence at or after this stream time."""
+        return start <= self._playback_through or any(
+            window.end is None for window in self.windows.values()
+        )
 
     def overlaps_spoken_reply(self, start, end):
         """Whether retained or lost playback evidence vetoes the owner exception."""

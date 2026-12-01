@@ -1450,15 +1450,46 @@ policy and is never advertised in the started event's closed v1 `dismissal` obje
 An absent or null bar preserves the prior policy; this
 configurable transcript guard does not establish model accuracy on real speech.
 
-**Contract decision: "stop the music".** When the host itself plays media the assistant
-started, "Stop the music" is judged a request (`none`, usually attended), not a
-dismissal, and reaches the host as a `request`; the host stops the media by handling
-the request. A bare "Stop." during playback is a dismissal. Hosts that want any "stop"
-during media to halt it at once should treat `stop`-kind dismissals and such requests
-alike.
+**Contract decision for "stop the music".** When the host plays media the assistant
+started, it can stop that media by handling a `request` for "Stop the music" if the
+turn passes the ordinary request gates. Media mode can hold an unnamed request.
+During assistant reply playback, a provider dismissal for "Stop the music" can still
+emit a playback `dismiss`. A bare "Stop." uses the configured stop-phrase path.
+Hosts that want either form to halt media can handle both playback dismissals and
+explicit requests to stop media.
 
-**Narrow named-handoff veto (#268).** Only a provider dismissal (`reason: "decision"`)
-can be vetoed, and only when the whole utterance has this form:
+**Requests with control words (#351).** With provider `attend` and `system` evidence,
+a deterministic English matcher can recognize a whole task such as "cancel my meeting",
+"stop the timer", or "write a goodbye message". A vocative is optional. To strip it, the
+opening text must match one configured name or variant exactly after casefolding and be
+immediately followed by a comma or colon. The original turn and the original text after
+the vocative are checked for configured stop phrases and closings before apostrophes
+are normalized for task matching. A control-shaped name or an extra clause keeps the
+provider dismissal.
+
+The matcher can change a provider dismissal to `uncertain` with its original confidence
+only when all of the following hold at decision time.
+
+- No other transcript is waiting for a decision.
+- There is no request from any speaker ending at or after the turn's start minus the
+  withdrawal window in the delivered, open, host outcome or latest-request records.
+  This includes unrelated requests and concurrent work. For example, "write a goodbye
+  message" after another speaker's recent request keeps its provider dismissal even
+  when that request cannot be withdrawn.
+- There is no pending or queued reply or acknowledgement, including nonterminal host
+  request outcomes, unresolved legacy replies and a still-valid acknowledgement hold.
+- There is no active or scoped playback on either clock, open `reply_window`, or
+  playback overlapping the turn within the existing echo margin. No retained or
+  evicted playback evidence on either clock can reach the turn's start or later.
+  Playback that starts after the turn begins counts even when it has ended by decision
+  time or the transcript arrives after playback history has been evicted. Evicting a
+  still-open phase scope disables the veto for the rest of the session.
+
+The ordinary request gates still apply. Configured stop-phrase dismissals keep their
+existing path.
+
+**Narrow named-handoff veto (#268).** The handoff veto applies to a provider dismissal
+(`reason: "decision"`) when the whole utterance has this form:
 
 ```text
 <configured assistant name>, <that's all | that is all | that's it> for you <for | on | about> [the] <task words> [please | thanks]
@@ -1504,12 +1535,10 @@ Normal attention, speaker, meeting and media policy still govern request deliver
 Configured stop-phrase dismissals (`reason: "stop-phrase"`) are never vetoed.
 
 **Known limitations and classifier follow-up to [#268](https://github.com/mickdarling/rightyo/issues/268).**
-Every other handoff phrasing leaves the provider's decision unchanged, including
+Other handoff phrasings leave the provider's dismissal decision unchanged, including
 "Helper, that's all, can you write up the notes", "Helper, that's it, send me the
-summary", and "Helper, that's all, and stop the timer". Tests deliberately assert
-these current unvetoed dismissals. General dismissal-versus-request disambiguation
-needs a classifier follow-up, tracked in [#269](https://github.com/mickdarling/rightyo/issues/269);
-no broader regex rule or validated classifier improvement is included here.
+summary", and "Helper, that's all, and stop the timer". Broader handoff
+disambiguation is tracked in [#269](https://github.com/mickdarling/rightyo/issues/269).
 
 A dismissed turn never forms a request, even when its attention was `attend` (Jev often
 attends "Haili, stop." as addressed to the system, which is right about the addressee).

@@ -16,9 +16,11 @@ from threading import RLock
 from rightyo.addressedness import (
     LINE_BREAKS,
     answer_shaped,
+    dismissal_shaped,
     follow_up_cued,
     guest_address_tail,
     mentions_name,
+    ordinary_control_word_request,
     possible_aside,
     question_shaped,
     spoken_reply_cue,
@@ -667,6 +669,37 @@ def _named_handoff(text, addressing):
     )
 
 
+def _control_word_task(text, addressing, stop_rules, conversation):
+    """Match the whole task, with at most one exact configured vocative."""
+    if any(char in text for char in LINE_BREAKS):
+        return False
+
+    def is_control(phrase):
+        return stop_rules.is_stop_phrase(phrase) or (
+            conversation is not None and conversation.is_closing(phrase)
+        )
+
+    if is_control(text):
+        return False
+    if addressing is not None:
+        # Names can contain punctuation. Compare the original prefix using only casefold.
+        prefix = re.match(r"([^,:]+)[,:]", text)
+        if prefix is not None:
+            name = prefix[1]
+            if any(
+                name.casefold() == spelling.casefold()
+                for canonical in addressing.names
+                for spelling in (canonical, *addressing.spellings(canonical))
+            ):
+                if is_control(name) or dismissal_shaped(name):
+                    return False
+                text = text[prefix.end() :]
+                if is_control(text):
+                    return False
+    # Only the task matcher normalizes apostrophes and whitespace.
+    return ordinary_control_word_request(text)
+
+
 def _role_state(record):
     """The bounded fields a role provider needs; session/source identifiers are omitted."""
     state = {name: record[name] for name in ("text", "speaker_id", "start_ms", "end_ms", "overlap")}
@@ -879,6 +912,7 @@ class SpeechEvents:
         # it plays), as the host reports them (#124); bounded.
         self._playbacks = deque(maxlen=MAX_PLAYBACKS)
         self._playback_scopes = {}
+        self._playback_veto_through = -1
         self._spoken_replies = None
         # Eligible voice times, labels and entry-time timeline bindings (#283, #307). The
         # session accepts at most 1,000 turns, so this cannot discard qualifying history.
@@ -1108,6 +1142,7 @@ class SpeechEvents:
         self._others_turns.clear()
         self._pending_others_turns.clear()
         self._playbacks.clear()
+        self._playback_veto_through = -1
         self._deferred_private_exit = None
         self._playback_scopes.clear()
         self._spoken_replies = None
@@ -1877,6 +1912,35 @@ class SpeechEvents:
         if self._comparable(dismisser, facts):
             return dismisser["speaker_id"] == facts["speaker_id"]
         return loose
+
+    def _idle_for_control_word_task(self, turn):
+        """Require affirmative evidence of idle state without consulting dismissal authority."""
+        # This turn is already popped. Even an unrelated undecided turn may be work.
+        if self._pending:
+            return False
+        start = turn.start_ms
+        cutoff = start - self._dismissal.window_ms
+        if (
+            any(facts["end_ms"] >= cutoff for facts in self._delivered.values())
+            or any(end >= cutoff for end in self._open.values())
+            or any(end >= cutoff for end in self._request_outcome_ends.values())
+            or (self.last_request is not None and self.last_request[0] >= cutoff)
+        ):
+            return False
+        spoken = self._spoken_replies
+        return not (
+            self._legacy_requests
+            or any(state not in TERMINAL for state in self._request_outcomes.values())
+            or (self._pending_ack is not None and start < self._pending_ack["until_ms"])
+            or self._playback_scopes
+            or start <= self._playback_veto_through
+            or self._playback_overlaps(start, turn.end_ms)
+            or (
+                spoken is not None
+                and (spoken.playing or spoken.legacy_pending or start < spoken.forgotten_until)
+            )
+            or (self.self_voice is not None and self.self_voice.playback_since(start))
+        )
 
     @staticmethod
     def _facts(turn):
@@ -2773,12 +2837,13 @@ class SpeechEvents:
             playback = None
             if state == "reply_ended" and (previous is None or previous in TERMINAL):
                 # A late actual end may close only its own echo span, never revive a request.
+                at = now_ms if audio_ms is None else audio_ms
                 if self._spoken_replies is not None and request in self._spoken_replies.playing:
-                    self._spoken_replies.report(
-                        "ended", request, now_ms if audio_ms is None else audio_ms, None
-                    )
+                    self._playback_veto_through = max(self._playback_veto_through, self._now, at)
+                    self._spoken_replies.report("ended", request, at, None)
                 span = self._playback_scopes.pop(request, None)
                 if span is not None:
+                    self._playback_veto_through = max(self._playback_veto_through, self._now)
                     span[1] = now_ms
                     playback = "ended"
             if previous is None or (previous in TERMINAL and state != previous):
@@ -2951,6 +3016,12 @@ class SpeechEvents:
                     last = self._spoken_replies.last_delivered
                     if not pending or (len(pending) == 1 and last in pending):
                         clip_request = last
+                if len(self._spoken_replies.closed) == MAX_PLAYBACKS:
+                    prior = self._spoken_replies.playing.get(request_id)
+                    if phase == "ended" or (prior is not None and prior[0] < at):
+                        self._playback_veto_through = max(
+                            self._playback_veto_through, self._now, now_ms
+                        )
                 started_for = self._spoken_replies.report(phase, request_id, at, clip_request)
                 if not self._scoped_replies and asked and not self._duck:
                     # An ambiguous guest clip cannot resolve an outstanding owner request.
@@ -2968,6 +3039,9 @@ class SpeechEvents:
             if self._active:
                 # The assistant's own audio, so its echo is never taken for a person's answer.
                 scope = request_id or "legacy"
+                # Keep both clocks and the most recent eviction even for transcripts
+                # that have yet to arrive. End-only reports are playback evidence too.
+                self._playback_veto_through = max(self._playback_veto_through, at, now_ms)
                 if phase == "started":
                     old = self._playback_scopes.pop(scope, None)
                     if old is not None:
@@ -2975,11 +3049,17 @@ class SpeechEvents:
                         if guest_reply:
                             self._end_replaced_hold(at)
                     if len(self._playback_scopes) >= MAX_PLAYBACKS:
+                        # An evicted open scope no longer has a provable end.
+                        self._playback_veto_through = float("inf")
                         del self._playback_scopes[next(iter(self._playback_scopes))]
                     span = [now_ms, None]
                     if len(self._playbacks) == MAX_PLAYBACKS:
                         # A confirming candidate keeps its veto through deque eviction.
                         evicted = self._playbacks[0]
+                        edge = self._now if evicted[1] is None else evicted[1] + PLAYBACK_MARGIN_MS
+                        self._playback_veto_through = max(
+                            self._playback_veto_through, self._now, edge
+                        )
                         candidate = self._deferred_private_exit
                         if candidate is not None and self._playback_excludes(
                             candidate.checks.turn, evicted
@@ -3981,6 +4061,16 @@ class SpeechEvents:
                             pass
                 elif key not in self._dismissed and _named_handoff(turn.text, self._addressing):
                     # Preserve confidence; this narrow policy abstains from dismissal.
+                    evidence["dismissal"] = "uncertain"
+                elif (
+                    key not in self._dismissed
+                    and event.decision.label == "attend"
+                    and event.decision.recipient == "system"
+                    and self._idle_for_control_word_task(turn)
+                    and _control_word_task(
+                        turn.text, self._addressing, self._stop_rules, self._conversation
+                    )
+                ):
                     evidence["dismissal"] = "uncertain"
                 else:
                     kind = event.decision.dismissal
