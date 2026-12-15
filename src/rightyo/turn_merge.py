@@ -118,6 +118,7 @@ from __future__ import annotations
 from typing import Any, Callable
 
 from .addressedness import backchannel_shaped, observe_gap, reply_wait, request_shaped
+from .asr_trace import join_sources
 from .contracts import MAX_TEXT_CHARS
 
 # A continuation that starts within this many milliseconds of the held fragment's last
@@ -322,6 +323,8 @@ class TurnMerger:
     def _predicate(predicate: Callable[[Any], bool], value: Any) -> bool:
         """Only a literal True counts; any other value, or an exception, is False."""
         try:
+            if isinstance(value, dict):
+                value.pop("asr_sources", None)  # private to the merger, never a host input
             return predicate(value) is True
         except Exception:  # noqa: BLE001 - an inference that fails never joins
             return False
@@ -420,8 +423,8 @@ class TurnMerger:
         """
         if self.breaks_turn is not None and self.breaks_turn(fragment["text"]):
             # A stop phrase must stay a whole turn of its own to be recognized downstream.
-            self._release(fragment)
-            self._emit(fragment)
+            self._release(fragment, reason="break")
+            self._emit(fragment, "break")
             return
         asked: dict[tuple, int] = {}
         if self._held_pause and (
@@ -449,6 +452,10 @@ class TurnMerger:
                 self._extended, self._base_window = False, None
                 self._heard_ms = None
                 joined = dict(fragment)
+                if "asr_sources" in fragment:
+                    joined["asr_sources"] = join_sources(
+                        wake["asr_sources"], fragment["asr_sources"]
+                    )
                 joined["text"] = wake["text"] + " " + fragment["text"]
                 joined["start_ms"] = wake["start_ms"]
                 # The name's speaker is inferred from the continuation: no owner authority.
@@ -502,6 +509,8 @@ class TurnMerger:
                     *held.get("labelled_spans", ()),
                     *fragment.get("labelled_spans", ()),
                 ]
+            if "asr_sources" in held:
+                held["asr_sources"] = join_sources(held["asr_sources"], fragment["asr_sources"])
             held["text"] = joined
             held["end_ms"] = max(held["end_ms"], fragment["end_ms"])
             self._hold_ms = self._hold_for(held)
@@ -532,9 +541,9 @@ class TurnMerger:
                 # The recognizer split the stop phrase itself ("never" + "mind"): emit
                 # the joined phrase now so no later fragment can join and hide it. A
                 # turn judged complete is not held for a continuation either.
-                self.flush()
+                self.flush(reason="complete" if complete else "break")
             return
-        self._release(fragment)
+        self._release(fragment, reason="following")
         complete = complete and not self._looks_unfinished(fragment["text"])
         # The owner's own longer pause (#735); 0 for everyone else and while it is off.
         pause = self._owner_pause_for(fragment, asked)
@@ -573,7 +582,7 @@ class TurnMerger:
             self._base_hold, self._base_passed = base_hold, False
             self._extended, self._base_window = extended, base_window
         else:
-            self._emit(fragment)
+            self._emit(fragment, "complete" if complete else "immediate")
 
     def _extension(self, base: int, hold: int) -> tuple[bool, int | None]:
         """Whether a hold is longer than `base`, the hold it would have had, and the
@@ -589,7 +598,7 @@ class TurnMerger:
         it is released now, before the piece being offered. Otherwise it is held as long
         as it would have been, which also bounds which backchannels it bridges."""
         if self._base_passed or not self._base_hold:
-            self._release(None, quiet=True)
+            self._release(None, quiet=True, reason="hold_change")
         else:
             self._hold_ms = self._base_hold
 
@@ -672,22 +681,24 @@ class TurnMerger:
                 # that hold would have (its gap evidence is frozen above).
                 self._held_pause = self._owner_pause_for(held, {})
                 if not self._held_pause:
-                    self._release(None, quiet=True)
+                    self._release(None, quiet=True, reason="hold_change")
                     return
         deadline = held["end_ms"] + self._hold_ms
         if open_since_ms is None or open_since_ms > deadline:
             if now_ms >= deadline:
                 # No fragment arrived through the whole window: quiet, unless speech was
                 # detected that recognition produced no text from.
-                self._release(None, quiet=True)
+                self._release(None, quiet=True, reason="deadline")
             elif now_ms + stalled_ms >= deadline:
-                self.flush()
+                self.flush(reason="input_stall")
 
-    def flush(self) -> None:
+    def flush(self, *, reason: str = "flush") -> None:
         """Release the held fragment now, retaining frozen or bridged gap evidence."""
-        self._release(None)
+        self._release(None, reason=reason)
 
-    def _release(self, following: dict[str, Any] | None, *, quiet: bool = False) -> None:
+    def _release(
+        self, following: dict[str, Any] | None, *, reason: str, quiet: bool = False
+    ) -> None:
         """Emit the held fragment, with the gap observed up to `following` when enabled."""
         held, self._held = self._held, None
         heard, self._heard_ms = self._heard_ms, None
@@ -724,12 +735,14 @@ class TurnMerger:
         elif self.reply_wait_ms and not held_complete and (following is not None or quiet):
             # A turn judged complete keeps an unobserved gap, as without the hold.
             held["post_turn_gap"] = observe_gap(held, following, self._hold_ms)
-        self._emit(held)
+        self._emit(held, reason)
         for backchannel in bridged:
-            self._emit(backchannel)
+            self._emit(backchannel, "backchannel")
 
-    def _emit(self, fragment: dict[str, Any]) -> None:
+    def _emit(self, fragment: dict[str, Any], reason: str) -> None:
         published = dict(fragment)
+        if "asr_sources" in published:
+            published["release"] = reason
         published.pop("speaker_conflict", None)
         self.emit(published)
 

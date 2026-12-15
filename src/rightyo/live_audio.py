@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, NamedTuple
 
 from .addressedness import reply_wait
+from .asr_trace import MAX_ERRORS, AsrTrace, Source
 from .contracts import PROVENANCE, Turn, WordAttribution, identifier, utterance_scoped_speaker
 from .providers import Diarizer, Transcriber
 from .silero_vad import SpeechVad
@@ -53,6 +54,9 @@ MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 ASR_END_PADDING_MS = 1000
 # Two 10 ms whisper timestamp ticks (one PCM frame): tolerate rounding jitter only.
 ASR_TIMING_JITTER_MS = 20
+# Move the decoder edge by 50 whole 10 ms ticks. Only the retry WAV changes:
+# pre-roll, held PCM, diarization and the timestamp validator keep the original clock.
+ASR_RETRY_SILENCE_MS = 500
 PRIVATE_ONSET_QUIET_MS = 200
 PRIVATE_EXIT_TAIL_MS = 1728  # Fixed at 54 native blocks by the #350 round-19 ruling.
 # Recovery alone is asynchronous and bounded. The first decode retains its configured
@@ -261,6 +265,7 @@ class LiveConfig:
     on_private_turn_audio: Callable[[Turn, memoryview], None] | None = None
 
     silero_vad: SpeechVad | None = None
+    asr_trace: AsrTrace | None = None
 
     def __post_init__(self) -> None:
         identifier(self.session_id, "session_id")
@@ -1054,13 +1059,25 @@ def recognizer_dir() -> str:
     )
 
 
-def _wav_bytes(pcm: bytes) -> bytes:
+@dataclass(frozen=True)
+class _RetryDecode:
+    """Only the local CLI options needed for one recovery attempt."""
+
+    whisper_executable: str | Path
+    whisper_model: str | Path
+    timeout_seconds: float
+    padded: bool
+
+
+def _wav_bytes(pcm: bytes, *, padded: bool = False) -> bytes:
     buffer = io.BytesIO()
     with wave.open(buffer, "wb") as target:
         target.setnchannels(1)
         target.setsampwidth(2)
         target.setframerate(SAMPLE_RATE)
         target.writeframes(pcm)
+        if padded:
+            target.writeframes(bytes(ASR_RETRY_SILENCE_MS * BYTES_PER_MS))
     return buffer.getvalue()
 
 
@@ -1099,7 +1116,7 @@ def _bounded_stdout(process: subprocess.Popen, deadline: float) -> bytes:
 
 
 def _transcribe(
-    config: LiveConfig,
+    config: LiveConfig | _RetryDecode,
     pcm: bytes,
     register: Callable[[subprocess.Popen], None] | None = None,
 ) -> dict[str, Any]:
@@ -1133,9 +1150,10 @@ def _transcribe(
             stderr=subprocess.DEVNULL,
             env={"PATH": os.defpath, "HOME": sandbox, "TMPDIR": sandbox},
         )
+        padded = isinstance(config, _RetryDecode) and config.padded
         feeder = threading.Thread(
             target=_feed,
-            args=(process.stdin, _wav_bytes(pcm)),
+            args=(process.stdin, _wav_bytes(pcm, padded=padded)),
             name="rightyo-asr-feed",
             daemon=True,
         )
@@ -1213,6 +1231,16 @@ class _RecognizerWindow:
     # coalesced. Multiple words can also share a single supplied timestamp.
     spoken_intervals: list[_SpokenInterval] | None = None
 
+    # Opt-in numeric evidence only. Fixed-size per attempt, independent of token count.
+    errors: tuple[tuple[int, int], ...] = ()
+    retry_errors: tuple[tuple[int, int], ...] = ()
+    probability: float = 0.0
+    tokens: int = 0
+
+    @property
+    def all_bounds(self) -> bool:
+        return 0 < self.segments == self.reasons[1]
+
     @property
     def rejected(self) -> int:
         return sum(self.reasons[:4])
@@ -1233,7 +1261,30 @@ def _punctuation(text: str) -> bool:
     return bool(value) and all(unicodedata.category(c).startswith("P") for c in value)
 
 
-def _recognizer_window(document: dict[str, Any], duration_ms: int) -> _RecognizerWindow:
+def _padding_token(tokens: Any, duration_ms: int) -> bool:
+    # Even a segment starting inside real audio can put a word wholly in silence.
+    # Reject the segment before the ordinary token fallback can restore that word.
+    if not isinstance(tokens, list):
+        return False
+    for token in tokens:
+        if not isinstance(token, dict) or not isinstance(token.get("offsets"), dict):
+            continue
+        value = token.get("text")
+        if not isinstance(value, str) or not value.strip():
+            continue
+        if (value.startswith("[_") and value.endswith("]")) or (
+            value.startswith("<|") and value.endswith("|>")
+        ):
+            continue
+        left = token["offsets"].get("from")
+        if type(left) is int and left >= duration_ms:
+            return True
+    return False
+
+
+def _recognizer_window(
+    document: dict[str, Any], duration_ms: int, *, padded: bool = False, trace: bool = False
+) -> _RecognizerWindow:
     """Keep every usable segment in source order, without moving its valid times.
 
     Clamp CLI end padding, retain zero-duration text (no direct speaker evidence), and
@@ -1309,6 +1360,10 @@ def _recognizer_window(document: dict[str, Any], duration_ms: int) -> _Recognize
             reason = 1
         elif not (0 <= start <= duration_ms and 0 <= end <= duration_ms + ASR_END_PADDING_MS):
             reason = 2
+        elif padded and (
+            start >= duration_ms or _padding_token(segment.get("tokens"), duration_ms)
+        ):
+            reason = 2
         elif start - end > ASR_TIMING_JITTER_MS:
             reason = 3
         else:
@@ -1318,6 +1373,15 @@ def _recognizer_window(document: dict[str, Any], duration_ms: int) -> _Recognize
             else:
                 start, end = max(start, previous_start), max(end, previous_end)
         if reason:
+            if trace and reason != 1 and len(window.errors) < MAX_ERRORS:
+                # Signed offsets from the original left and right edges. Bound
+                # arbitrary-size decoder integers before retaining or printing.
+                window.errors += (
+                    tuple(
+                        max(-999999, min(999999, x))
+                        for x in (original[0], original[1] - duration_ms)
+                    ),
+                )
             reasons[reason - 1] += 1
             window.gaps.add(len(result))
             segment_gaps.add(len(fallbacks))
@@ -1363,6 +1427,11 @@ def _recognizer_window(document: dict[str, Any], duration_ms: int) -> _Recognize
                 value.startswith("<|") and value.endswith("|>")
             ):
                 continue
+            if trace and value.strip():
+                probability = token.get("p")
+                if type(probability) in (int, float) and 0 <= probability <= 1:
+                    window.probability += probability
+                    window.tokens += 1
             # Tokens can split a word, or start another immediately after a
             # comma. Preserve this distinction independently of published units.
             preceding = reconstructed[-1:] or segment_prefix
@@ -1449,7 +1518,7 @@ class WhisperCppTranscriber:
         duration = len(pcm) // BYTES_PER_MS
         self._window = None
         document = _transcribe(self.config, pcm, register)
-        window = _recognizer_window(document, duration)
+        window = _recognizer_window(document, duration, trace=self.config.asr_trace is not None)
         window.elapsed_ms = max(0, round((time.monotonic() - started) * 1000))
         self._window = window
         # The processor owns ordered accounting and optional background recovery.
@@ -1495,6 +1564,13 @@ class _FinalizedWindow:
     vad_block_ms: int = 0
     # At most four integer pairs, covered by the fixed base-entry charge in held_bytes.
     outside_blockers: tuple[tuple[int, int], ...] = ()
+    close_reason: str = "eof"
+    last_active_ms: int = 0
+    input_bytes: int = 0
+    queue_depth: int = 0
+    recovery_depth: int = 0
+    padded: bool = False
+    sources: tuple[Source, ...] = ()
 
     def release(self) -> None:
         """Discard owned PCM/text evidence; safe to repeat during shutdown."""
@@ -1511,6 +1587,7 @@ class _FinalizedWindow:
         self.window = None
         self.timeline = []
         self.outside_blockers = ()
+        self.sources = ()
         self.exit_voice_span = None
         self.vad_mask = None
         # A released barrier has no recognizer metadata left to coalesce into.
@@ -1557,13 +1634,18 @@ class _WindowRecovery:
         self.done = threading.Event()
         self.process: subprocess.Popen | None = None
         self.result: _RecognizerWindow | None = None
-        self.config = replace(
-            config, timeout_seconds=min(config.timeout_seconds, ASR_REDECODE_SECONDS)
+        assert packet.window is not None
+        self.config = _RetryDecode(
+            config.whisper_executable,
+            config.whisper_model,
+            min(config.timeout_seconds, ASR_REDECODE_SECONDS),
+            packet.window.all_bounds,
         )
         self.started = self.expires = 0.0
-        assert packet.window is not None
         self.pcm = packet.pcm
         self._initial = replace(packet.window)
+        self._trace = config.asr_trace is not None
+        packet.padded = self.config.padded
         # No PCM/text in Thread.args: ownership stays explicit and accountable.
         self.thread = threading.Thread(target=self._run, name="rightyo-asr-recovery", daemon=True)
 
@@ -1600,10 +1682,14 @@ class _WindowRecovery:
                 return
             try:
                 retry = _recognizer_window(
-                    _transcribe(self.config, pcm, self._register), len(pcm) // BYTES_PER_MS
+                    _transcribe(self.config, pcm, self._register),
+                    self.packet.duration_ms,
+                    padded=self.config.padded,
+                    trace=self._trace,
                 )
             except Exception:  # noqa: BLE001 - no private exception escapes the worker
                 retry = _RecognizerWindow([], {0}, reasons=(0, 0, 0, 0, 1, 0))
+            retry.errors, retry.retry_errors = initial.errors, retry.errors
             retry.retry_segments = retry.segments
             retry.segments = initial.segments
             retry.reasons = tuple(a + b for a, b in zip(initial.reasons, retry.reasons))
@@ -2378,7 +2464,7 @@ class LiveProcessor:
             self._release_stalled_turn(kind)
             return
         if kind == "flush":
-            self._merger.flush()
+            self._merger.flush(reason="flush")
             return
         spans = self._merger.held_spans()
         if not spans:
@@ -2386,7 +2472,7 @@ class LiveProcessor:
         if self.config.private is None or any(self._heard_private(*span) for span in spans):
             self._merger.discard()
         else:
-            self._merger.flush()
+            self._merger.flush(reason="privacy")
 
     def _take_renewal(self) -> bool:
         """Claims a requested renewal once its privacy end is reached (round 21): the request
@@ -2434,6 +2520,8 @@ class LiveProcessor:
             return True, True
 
     def _push_diarizer(self, pcm: bytes, private: bool, uncertain: bool) -> None:
+        if private and self.config.asr_trace is not None:
+            self.config.asr_trace.exclude_through(self._received_ms * BYTES_PER_MS + len(pcm))
         diarizer_pcm = self._diarizer_frame(pcm, private)
         with self._private_lock:
             self._privacy_uncertain |= uncertain
@@ -2542,6 +2630,7 @@ class LiveProcessor:
                     self._diarizer.segments(),
                     complete=self._complete,
                     natural_end=ending_pause or self._complete,
+                    close_reason="cap" if at_cap else "hangover",
                 )
             elif self._complete or self._ask_end_of_turn():
                 self._finalize_when_attributed()
@@ -2598,7 +2687,7 @@ class LiveProcessor:
         ):
             # The input can die mid-utterance. Flush the held turn and leave the
             # unfinished audio for the normal input, EOF or cancellation path.
-            self._merger.flush()
+            self._merger.flush(reason="input_stall")
         if self._counter != emitted:
             self._diagnostic(
                 "turn_hold released reason=input_stall"
@@ -2667,7 +2756,7 @@ class LiveProcessor:
             f"end_of_turn finalized silence_ms={self._received_ms - self._last_voice_ms}",
             span=(self._utterance_start, self._received_ms),
         )
-        self._finalize(timeline, complete=True, natural_end=True)
+        self._finalize(timeline, complete=True, natural_end=True, close_reason="smart_turn")
 
     def _diagnostic(self, message: str, *, span: tuple[int, int] | None = None) -> None:
         """Report `message`; one about the utterance heard over `span` is withheld if that
@@ -2716,7 +2805,12 @@ class LiveProcessor:
         return span
 
     def _finalize(
-        self, timeline: list[dict[str, Any]], complete: bool = False, *, natural_end: bool = False
+        self,
+        timeline: list[dict[str, Any]],
+        complete: bool = False,
+        *,
+        natural_end: bool = False,
+        close_reason: str = "eof",
     ) -> None:
         self._complete = False
         if not self._utterance:
@@ -2755,6 +2849,10 @@ class LiveProcessor:
                 vad_block_ms=self._vad.chunk_ms if self._vad is not None else 0,
                 private_cleared_through=self._private_cleared_through,
                 outside_blockers=outside_blockers,
+                close_reason=close_reason,
+                input_bytes=len(pcm),
+                last_active_ms=self._last_voice_ms - FRAME_BYTES // BYTES_PER_MS,
+                queue_depth=self.config.asr_trace.queue_depth if self.config.asr_trace else 0,
             )
             self._finalizing = packet
             self._discard_late_private_window_locked(packet)
@@ -2824,6 +2922,7 @@ class LiveProcessor:
                 invalid = (
                     packet.window is not None and not packet.window.units and packet.window.rejected
                 )
+                packet.recovery_depth = len(self._recoveries)
                 retry = not overflow and invalid and len(self._recoveries) < ASR_RECOVERY_WINDOWS
                 if not overflow and not retry and not packet.discarded:
                     held = [entry for entry in self._waiting if not entry.retry_pending]
@@ -3007,6 +3106,69 @@ class LiveProcessor:
             end += FRAME_BYTES
         return max(anchor, end // BYTES_PER_MS)
 
+    def _trace_window(self, packet, window, pcm, units, suppressed):
+        trace = self.config.asr_trace
+        start = packet.offset * BYTES_PER_MS
+        end = start + packet.input_bytes
+        if (
+            trace is None
+            or window is None
+            or packet.discarded
+            or packet.private_loss
+            or packet.loss_count != 1
+            or not trace.public(start, end)
+        ):
+            return
+        if not suppressed and units:
+            packet.sources = (
+                Source(
+                    packet.number,
+                    start,
+                    end,
+                    window.retry_segments if window.retried else window.segments,
+                    _frame_rms(pcm),
+                    window.probability,
+                    window.tokens,
+                ),
+            )
+        outcome = (
+            "lost"
+            if suppressed
+            else "empty"
+            if not units
+            else "salvaged"
+            if window.rejected or window.repaired or window.retried
+            else "ok"
+        )
+        mode = "silence" if packet.padded else "same" if window.retried else "none"
+        retry = (
+            "none"
+            if not window.retried
+            else "failed"
+            if window.reasons[4]
+            else "empty"
+            if not window.retry_segments
+            else "lost"
+            if suppressed
+            else "ok"
+        )
+
+        def errors(pairs):
+            return ",".join(f"{left:+d}/{right:+d}" for left, right in pairs) or "none"
+
+        trace.record(
+            start,
+            end,
+            f"asr_window_trace window_id={packet.number} start_ms={packet.offset}"
+            f" end_ms={packet.offset + packet.duration_ms} close={packet.close_reason}"
+            f" first_active_ms={packet.voice_start} last_active_ms={packet.last_active_ms}"
+            f" complete={int(packet.complete)} outcome={outcome} segments={window.segments}"
+            f" rejected={window.rejected} offsets_ms={errors(window.errors)}"
+            f" retry_mode={mode} retry_outcome={retry} retry_segments={window.retry_segments}"
+            f" retry_offsets_ms={errors(window.retry_errors)} asr_elapsed_ms={window.elapsed_ms}"
+            f" queue_depth={packet.queue_depth} recovery_depth={packet.recovery_depth}",
+        )
+
     def _publish_window(self, packet: _FinalizedWindow) -> None:
         # Privacy-off/Stop release the packet under this same lock. Never iterate or
         # slice its shared units outside it; cuts remain valid only while not discarded.
@@ -3048,6 +3210,8 @@ class LiveProcessor:
         if private:
             self._private_skipped_segments += skipped
             self._private_skipped_utterances += packet.loss_count if suppressed else 0
+        if self.config.asr_trace is not None and not private:
+            self._trace_window(packet, window, pcm, unit_count, suppressed)
         if self._merger.holding:
             self._merger.heard(packet.voice_start)
         if (
@@ -3087,7 +3251,7 @@ class LiveProcessor:
         if suppressed:
             # A held turn must not be joined across the suppressed utterance to a later
             # one ("Do not stop." published as "Do stop."): release it on its own now.
-            self._merger.flush()
+            self._merger.flush(reason="loss")
             return
         gaps = window.gaps if window is not None else set()
         cuts = sorted({0, unit_count} | gaps)
@@ -3097,7 +3261,7 @@ class LiveProcessor:
                     return
                 units = checked[left:right]
             if left in gaps:
-                self._merger.flush()
+                self._merger.flush(reason="loss")
             self._publish_units(
                 units,
                 timeline,
@@ -3116,7 +3280,7 @@ class LiveProcessor:
         if self.closed or packet.discarded:
             return
         if unit_count in gaps:
-            self._merger.flush()
+            self._merger.flush(reason="loss")
         self._merger.due(packet.through_ms, None)
 
     def _publish_units(
@@ -3361,6 +3525,8 @@ class LiveProcessor:
                 end = (group["end_ms"] - offset) * BYTES_PER_MS
                 self._emit(group, memoryview(pcm)[start:end])
             else:
+                if self.config.asr_trace is not None:
+                    group["asr_sources"] = packet.sources
                 self._merger.offer(group, complete=complete and index == len(groups) - 1)
 
     def _emit(self, group: dict[str, Any], private_pcm: memoryview | None = None) -> None:
@@ -3372,6 +3538,7 @@ class LiveProcessor:
         inferred = group.pop("inferred", False) is True
         spans = group.pop("labelled_spans", None)
         head = group.pop("diarized_head", None)
+        sources = group.pop("asr_sources", ())
         attribution = WordAttribution()
         if group["start_ms"] < self._unlabelled_before_ms or self._heard_private(
             group["start_ms"], group["end_ms"]
@@ -3380,6 +3547,7 @@ class LiveProcessor:
             # diarizer, or joined to its label, so published unlabelled with no label evidence.
             # Private PCM was replaced by silence: even a stale timeline's owner label
             # cannot authenticate that voice. Full exits use the isolated sentence check.
+            sources = ()
             group["speaker"], inferred, spans, head = None, False, None, None
         elif group["speaker"] is not None and group["speaker_provenance"] == "diarization-timeline":
             # Count spoken words only. A punctuation-only token cannot establish standing.
@@ -3427,6 +3595,15 @@ class LiveProcessor:
         if private_pcm is not None:
             self.config.on_private_turn_audio(turn, private_pcm)
         self.on_turn(turn)
+        if sources and not self.closed:
+            self.config.asr_trace.turn(
+                sources,
+                self._counter,
+                turn.start_ms,
+                turn.end_ms,
+                turn.speaker_id is not None,
+                group["release"],
+            )
 
     def finish(self) -> None:
         if self.closed:
@@ -3448,7 +3625,7 @@ class LiveProcessor:
                 self._finalize(self._diarizer.finish())
             self._drain_results(wait=True)
             self._cancel_private_exit()  # EOF supplies no further absence evidence.
-            self._merger.flush()
+            self._merger.flush(reason="eof")
         except Exception:
             self.failed = True
             raise

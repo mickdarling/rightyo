@@ -30,6 +30,7 @@ from rightyo.addressedness import (
     scene_text,
     unfinished_shaped,
 )
+from rightyo.asr_trace import AsrTrace
 from rightyo.capture import (
     CaptureError,
     MacMicrophoneCapture,
@@ -511,6 +512,7 @@ class PrototypeConfig:
     timeline_window_ms: int = TIMELINE_WINDOW_MS
     self_voice: SelfVoiceConfig = SelfVoiceConfig()
     silero_vad: VadConfig | None = None
+    asr_trace: bool = False
 
     @property
     def voiceprint_roles(self) -> bool:
@@ -550,6 +552,9 @@ class PrototypeConfig:
             if not isinstance(raw, dict):
                 raise ValueError
             transcriber = transcriber_spec(raw.pop("transcriber", None))
+            asr_trace = raw.pop("asr_trace", False)
+            if type(asr_trace) is not bool or (asr_trace and transcriber["kind"] != "whisper.cpp"):
+                raise ValueError
             diarizer = diarizer_spec(raw.pop("diarizer", None))
             synthetic = is_synthetic(transcriber) or is_synthetic(diarizer)
             if synthetic and (
@@ -694,6 +699,7 @@ class PrototypeConfig:
                 session_budget_seconds=budget,
                 request_former=forming,
                 transcriber=transcriber,
+                asr_trace=asr_trace,
                 diarizer=diarizer,
                 hosted_decisions=hosted_decisions,
                 decision_max_requests=decision_requests,
@@ -1687,7 +1693,7 @@ class PrototypeController:
             self._private_sentence.replace(turn, pcm)
 
     def _audio(self, generation, stop, session, work, memory, mode):
-        capture = processor = end_of_turn = shadow = vad = None
+        capture = processor = end_of_turn = shadow = vad = trace = None
         try:
             # Voice exits require enrolled roles. Always diagnose an explicitly configured VAD.
             if self.config.silero_vad is not None or self.config.voiceprint_roles:
@@ -1706,8 +1712,17 @@ class PrototypeController:
             if owner is None and self.config.turn_owner_pause_ms:
                 # The owner-only pause (#735) uses the same owner predicate.
                 owner = self._turn_owner()
+            events = self._events
+            if (
+                self.config.asr_trace
+                and mode in LIVE_MODES
+                and isinstance(events, SpeechEvents)
+                and events.duck_control
+            ):
+                trace = AsrTrace(lambda: None if stop.is_set() else events.capture_epoch)
             processor = self.processor_factory(
                 LiveConfig(
+                    asr_trace=trace,
                     session_id=session,
                     whisper_executable=self.config.whisper_executable,
                     whisper_model=self.config.whisper_model,
@@ -1906,6 +1921,8 @@ class PrototypeController:
             with self._lock:
                 if generation == self._generation:
                     self._private_sentence.clear()
+            if trace is not None:
+                trace.close()
             if capture is not None:
                 capture.stop()
             if processor is not None:
@@ -1945,7 +1962,7 @@ class PrototypeController:
         if (
             isinstance(capture, QueuedPcmCapture)
             and isinstance(events, SpeechEvents)
-            and events.unlabelled_scorer is not None
+            and (events.unlabelled_scorer is not None or self.config.asr_trace)
         ):
 
             def snapshot():
@@ -1980,6 +1997,18 @@ class PrototypeController:
             # Read with the clock under the lock, so a change stamped after this chunk
             # never leaves a chunk heard in privacy in the speaker ring.
             private = self._private_audio()
+            if self.config.asr_trace and isinstance(processor, LiveProcessor):
+                trace = processor.config.asr_trace
+                if trace is not None:
+                    # Include the whole accepted chunk (even pre-roll and partial
+                    # frames). A missing stamp cannot certify a public window.
+                    epoch = getattr(self._capture, "last_read_epoch", None)
+                    trace.capture(
+                        self._received_bytes - len(pcm),
+                        self._received_bytes,
+                        None if private else epoch,
+                        getattr(self._capture, "queue_depth", -1),
+                    )
             if (
                 isinstance(self._events, SpeechEvents)
                 and self._events.unlabelled_scorer is not None

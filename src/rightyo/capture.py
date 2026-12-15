@@ -39,6 +39,10 @@ class QueuedPcmCapture:
         self.last_read_epoch = self._chunk_epoch = self._read_epoch = None
         self._backlog_bytes = 0
 
+    @property
+    def queue_depth(self) -> int:
+        return self._queue.qsize()
+
     def _before_read(self, carry, stream):
         if self.voiceprint_epoch is not None:
             epoch, positioned = self.voiceprint_epoch()

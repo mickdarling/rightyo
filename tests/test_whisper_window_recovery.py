@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+import wave
 from contextlib import redirect_stderr
 from dataclasses import replace
 from pathlib import Path
@@ -82,6 +83,119 @@ class WhisperWindowRecoveryTests(unittest.TestCase):
         if recovery is not None:
             self.assertTrue(recovery.done.wait(3), "authored recovery did not finish")
             processor._drain_results()
+
+    def cap_and_tail(self, processor):
+        for _ in range(600 + 17):  # 12000 ms cap, then 340 ms more voice
+            processor.push_pcm16(VOICE)
+        for _ in range(72):  # WAIT at 1000 ms, hangover at 1440 ms
+            processor.push_pcm16(SILENCE)
+
+    def test_cap_continuation_recovers_with_trailing_silence_only_in_retry_wav(self):
+        processor, turns, reports = self.processor(
+            turn_merge_gap_ms=3000, end_of_turn=lambda pcm: 0.01, end_of_turn_silence_ms=1000
+        )
+        prefix = doc(segment(" Keep the", 0, 11900))
+        rejected = doc(segment(" invalid", 0, 2790))  # 10 ms past the original allowance
+        recovered = doc(segment(" blue flag", 20, 340))
+        waves = []
+
+        def inspect_wav(_pipe, data):
+            with wave.open(io.BytesIO(data)) as wav:
+                waves.append(wav.readframes(wav.getnframes()))
+
+        child = Mock()
+        child.wait.return_value = 0
+        with (
+            patch("rightyo.live_audio.recognizer_dir", return_value="/var/empty"),
+            patch("rightyo.live_audio.subprocess.Popen", return_value=child),
+            patch("rightyo.live_audio._feed", side_effect=inspect_wav),
+            patch(
+                "rightyo.live_audio._bounded_stdout",
+                side_effect=[json.dumps(d).encode() for d in (prefix, rejected, recovered)],
+            ),
+        ):
+            self.cap_and_tail(processor)
+            processor.finish()
+        tail = VOICE * 17 + SILENCE * 72
+        self.assertEqual(waves, [VOICE * 600, tail, tail + bytes(500 * BYTES_PER_MS)])
+        self.assertEqual(processor.received_ms, 13780)
+        self.assertEqual(
+            [(t.text, t.start_ms, t.end_ms) for t in turns], [("Keep the blue flag", 0, 12340)]
+        )
+        self.assertIn("outcome=wait", reports[0])
+        self.assertIn("outcome=redecoded window_id=2 start_ms=12000 end_ms=13780", reports[1])
+
+    def test_padding_cannot_supply_negation_or_remove_loss_barrier(self):
+        for invalid in (
+            segment(" not", 0, 2790),
+            segment(" not", 1780, 1790),
+            segment(" not", 1790, 1890),
+            {**segment(" not", 10, 1890), "tokens": [segment(" not", 1790, 1890)]},
+        ):
+            with self.subTest(invalid=invalid):
+                processor, turns, reports = self.processor(turn_merge_gap_ms=3000)
+                with patch(
+                    "rightyo.live_audio._transcribe",
+                    side_effect=[
+                        doc(segment(" Do", 0, 11900)),
+                        doc(segment(" not", 0, 2790)),
+                        doc(invalid),
+                        doc(segment(" stop", 0, 100)),
+                    ],
+                ) as decode:
+                    self.cap_and_tail(processor)
+                    self.feed(processor)
+                    processor.finish()
+                self.assertEqual(decode.call_count, 4)
+                self.assertEqual([t.text for t in turns], ["Do", "stop"])
+                self.assertIn("outcome=lost window_id=2", reports[0])
+                self.assertIn("reasons=0,2,0,0,0,0", reports[0])
+
+    def test_only_all_bounds_gets_padding_and_overrun_clamps_to_original(self):
+        for rejected, padded in (
+            (doc(BAD, BAD), True),
+            (doc(BAD, segment(" reversed", 100, 0)), False),
+            (doc(segment(" reversed", 100, 0)), False),
+        ):
+            with self.subTest(rejected=rejected):
+                processor, turns, _ = self.processor()
+                with patch(
+                    "rightyo.live_audio._transcribe",
+                    side_effect=[rejected, doc(segment(" recovered", 100, 1940))],
+                ) as decode:
+                    self.feed(processor)
+                    processor.finish()
+                self.assertEqual(decode.call_count, 2)
+                self.assertIs(decode.call_args.args[0].padded, padded)
+                self.assertEqual([(t.start_ms, t.end_ms) for t in turns], [(100, 1640)])
+
+    def test_privacy_cancels_padded_retry_and_wipes_original_buffer(self):
+        processor, turns, reports = self.processor()
+        child, registered, release = Mock(), threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def decode(config, pcm, register):
+            if config.timeout_seconds != 5:
+                return doc(BAD)
+            if config.padded:
+                register(child)
+                registered.set()
+            release.wait(3)
+            return doc(GOOD)
+
+        with patch("rightyo.live_audio._transcribe", side_effect=decode):
+            self.feed(processor)
+            self.assertTrue(registered.wait(2))
+            worker = processor._recovery
+            original = worker.pcm
+            processor.begin_privacy(100 * BYTES_PER_MS)
+            child.kill.assert_called_once()
+            self.assertTrue(worker.cancelled.is_set())
+            self.assertFalse(any(original))
+            release.set()
+            processor.finish()
+        self.assertIsNone(worker.result)
+        self.assertEqual((turns, reports), ([], []))
 
     def test_mixed_good_and_bad_segments_keep_good_text_and_times(self):
         processor, turns, reports = self.processor(turn_merge_gap_ms=5000)

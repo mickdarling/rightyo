@@ -596,6 +596,51 @@ queued hosted work is then cancelled and decisions disabled for this session.
 Attention is then unavailable, rather than fabricated. There are no automatic retries.
 The confidence slider is an experiment setting, not a calibrated accuracy guarantee.
 
+## Local ASR recovery and optional diagnostics
+
+When local whisper.cpp rejects every segment for out-of-bounds timestamps,
+its one recovery attempt appends 500 ms of zeros to the WAV on stdin. This moves
+the decoder edge by 50 whole 10 ms ticks without shifting any source sample.
+The choice is experimental. Synthetic tests exercise the control flow, and
+recovery rates on real speech remain unknown.
+
+Validation still uses the original window. An end within the existing 1,000 ms
+allowance clamps to the original end. On a padded retry, a segment or text token
+starting at or beyond that edge rejects the segment. No padding reaches the
+diarizer, speaker evidence, privacy checks or stream clock. Other all-invalid
+timestamp results retain the ordinary unpadded retry. Mixed results keep usable
+segments, and an empty initial decode requests no retry. Unresolved loss still
+breaks joins. Recovery keeps four slots and a timeout of at most five seconds per
+attempt. Privacy boundaries still cancel intersecting work.
+
+For local whisper.cpp in ordinary `listen` microphone or stdin mode, the optional
+top-level boolean `"asr_trace": true` adds two records to child stderr. It defaults
+to false and leaves the host event stream and decision log unchanged.
+
+- `asr_window_trace` gives the window ID and original bounds, close reason
+  (`cap`, `hangover`, `smart_turn`, `eof`), first and last active frame starts,
+  completion flag, result (`ok`, `empty`, `salvaged`, `lost`), retry mode and
+  result, counts and elapsed time. Times are stream milliseconds. For each
+  attempt the first four rejected integer offset pairs show signed start relative
+  to window start and end relative to window end, saturated at ±999999 ms.
+  `queue_depth` samples waiting capture chunks at input acceptance and
+  `recovery_depth` counts occupied retry slots before admission.
+- `asr_turn` links the numeric suffix of the final turn ID to its source
+  `window_ids` and reports the release reason, bounds, duration and a speaker
+  presence bit. Energy (dBFS, floor −120), mean available text-token probability
+  (−1 if absent) and segment count describe the contributing decoder windows,
+  including when a window splits into several turns. `dropped=0` denotes an
+  emitted turn. There is no silence filter or silence-drop count on this branch.
+
+Only a contiguous run of audio stamped in the same public capture epoch is
+eligible, including pre-roll. Unknown, private, mixed and stale inputs are
+withheld. The writer checks the epoch again before writing. A write already
+started for public audio can finish later. Records contain fixed tokens and
+numbers only, with no words, identities, hashes or audio. Timing itself can be
+sensitive. A separate writer drops records under backpressure or on shutdown.
+The queue holds at most 64 records. Coalesced overflow losses and turns with
+more than 32 source windows omit their respective records.
+
 ## Context and stopping
 
 Everything here is in memory unless the operator opts in to the

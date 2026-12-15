@@ -40,15 +40,15 @@ A live session's terminal `session` event can carry two positive counts
 ([#78](https://github.com/mickdarling/rightyo/issues/78)), each absent when zero, so
 authored fixtures are unchanged:
 
-- `skipped_segments`: whisper.cpp segments with text whose own offsets were unusable (not
-  integers, negative, reversed, zero-length, starting at or after the end of the received
-  audio, or past the CLI's one second of padding). Each one suppresses its utterance.
-- `skipped_utterances`: utterances suppressed whole, with no turn published, either for
-  such a segment or because a recognizer unit's timestamps were invalid (not integers,
-  NaN, negative, reversed, or past the utterance) or out of order. Zero-length units in
-  order are valid.
+- `skipped_segments` counts local whisper.cpp segments rejected for unusable
+  offsets across both attempts. A window can retain valid segments on either side
+  of a gap. The gap prevents the two sides from joining.
+- `skipped_utterances` counts windows suppressed in full, including unsuccessful
+  recovery and invalid or out-of-order units at the shared recognizer boundary.
+  Ordered zero-length units are valid.
 
-The session keeps listening in both cases.
+The session keeps listening in both cases. See [local ASR recovery and optional
+diagnostics](prototype.md#local-asr-recovery-and-optional-diagnostics).
 
 Initial capabilities declare `activation: "finalized-turn"` when decisions are
 available, or `"disabled"` for transcription-only listening, `partials: false`,
