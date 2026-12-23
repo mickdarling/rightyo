@@ -310,6 +310,121 @@ class WhisperWindowRecoveryTests(unittest.TestCase):
                 self.assertIs(decode.call_args.args[0].padded, padded)
                 self.assertEqual([(t.start_ms, t.end_ms) for t in turns], [(100, 1640)])
 
+    def test_split_rejects_padding_and_outside_tokens_without_bridging_gaps(self):
+        processor, turns, reports = self.processor(turn_merge_gap_ms=5000)
+        left = doc(
+            segment(" First", 5000, 5400),
+            {**segment(" padding", 5800, 6000), "tokens": [segment(" padding", 6000, 6080)]},
+        )
+        right = doc(
+            segment(" Second", 20, 200),
+            {**segment(" outside", 240, 360), "tokens": [segment(" outside", -1, 360)]},
+            segment(" Third", 400, 600),
+            {**segment(" overrun", 5600, 5900), "tokens": [segment(" overrun", 5800, 6001)]},
+            segment(" past", 6000, 6020),
+        )
+        with patch(
+            "rightyo.live_audio._transcribe", side_effect=[doc(BAD), doc(BAD), left, right]
+        ) as decode:
+            for _ in range(12):
+                processor.push_pcm16(VOICE * 50)
+            processor.finish()
+        self.assertEqual(decode.call_count, 4)
+        self.assertEqual(
+            [(t.text, t.start_ms, t.end_ms) for t in turns],
+            [("First", 5000, 5400), ("Second", 6020, 6200), ("Third", 6400, 6600)],
+        )
+        self.assertEqual((processor.skipped_segments, processor.skipped_utterances), (6, 0))
+        self.assertIn("reasons=0,6,0,0,0,0 split_ms=6000 split_segments=2,5", reports[0])
+        self.assertNotIn("padding", str(reports))
+
+    def test_split_only_after_two_all_bounds_results_on_long_windows(self):
+        for duration, retry, count in (
+            (5980, doc(BAD), 2),
+            (6000, doc(), 2),
+            (6000, doc(BAD, segment(" reversal", 100, 0)), 2),
+            (6000, doc(BAD, GOOD), 2),
+            (6000, doc(BAD), 4),
+        ):
+            with self.subTest(duration=duration, retry=retry):
+                processor, turns, reports = self.processor()
+                with patch(
+                    "rightyo.live_audio._transcribe",
+                    side_effect=[doc(BAD), retry, LiveAudioError("CANARY"), doc(GOOD)],
+                ) as decode:
+                    for _ in range(duration // 20):
+                        processor.push_pcm16(VOICE)
+                    processor.finish()
+                self.assertEqual(decode.call_count, count)
+                if count == 4:
+                    self.assertEqual([(t.start_ms, t.end_ms) for t in turns], [(3020, 3180)])
+                    self.assertIn("reasons=0,2,0,0,1,0", reports[0])
+                    self.assertNotIn("CANARY", str(reports))
+
+    def test_split_shares_the_retry_deadline_and_keeps_a_finished_half(self):
+        processor, turns, reports = self.processor()
+
+        def decode(config, pcm, register):
+            if len(pcm) == 6000 * BYTES_PER_MS:
+                # Simulate a first half using the rest of the job's decoder budget.
+                processor._recovery.started -= 5
+                return doc(GOOD)
+            return doc(BAD)
+
+        with patch("rightyo.live_audio._transcribe", side_effect=decode) as transcribe:
+            for _ in range(12):
+                processor.push_pcm16(VOICE * 50)
+            processor.finish()
+        self.assertEqual(transcribe.call_count, 3)
+        self.assertEqual([t.text for t in turns], ["RECOVERED_FIXTURE"])
+        self.assertIn("reasons=0,2,0,0,1,0 split_ms=6000 split_segments=1,0", reports[0])
+
+    def test_no_split_for_private_or_unknown_window(self):
+        for private in (True, None):
+            with self.subTest(private=private):
+                processor, turns, reports = self.processor(private=lambda *_: private)
+                with (
+                    patch("rightyo.live_audio._transcribe", return_value=doc(BAD)) as decode,
+                    patch("rightyo.live_audio._quiet_split_ms") as split,
+                ):
+                    for _ in range(12):
+                        processor.push_pcm16(VOICE * 50)
+                    processor.finish()
+                split.assert_not_called()
+                self.assertEqual(decode.call_count, 2)  # original local exit path only
+                self.assertEqual((turns, reports), ([], []))
+                self.assertEqual((processor.skipped_segments, processor.skipped_utterances), (0, 0))
+
+    def test_privacy_at_public_end_cancels_first_half_and_prevents_second(self):
+        processor, turns, reports = self.processor()
+        child, entered, release = Mock(), threading.Event(), threading.Event()
+        inputs = []
+
+        def decode(config, pcm, register):
+            inputs.append(pcm)
+            if len(inputs) <= 2:
+                return doc(BAD)
+            register(child)
+            entered.set()
+            release.wait(5)
+            return doc(GOOD)
+
+        with patch("rightyo.live_audio._transcribe", side_effect=decode):
+            try:
+                for _ in range(12):
+                    processor.push_pcm16(VOICE * 50)
+                self.assertTrue(entered.wait(2))
+                processor.begin_privacy(12000 * BYTES_PER_MS)
+                child.kill.assert_called_once()
+                self.assertFalse(any(inputs[1]))
+                self.assertFalse(any(inputs[2]))
+            finally:
+                release.set()
+            self.settle(processor)
+            processor.finish()
+        self.assertEqual(len(inputs), 3)
+        self.assertEqual((turns, reports), ([], []))
+
     def test_privacy_cancels_padded_retry_and_wipes_original_buffer(self):
         processor, turns, reports = self.processor()
         child, registered, release = Mock(), threading.Event(), threading.Event()

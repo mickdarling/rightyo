@@ -41,8 +41,9 @@ A live session's terminal `session` event can carry two positive counts
 authored fixtures are unchanged:
 
 - `skipped_segments` counts local whisper.cpp segments rejected for unusable
-  offsets across both attempts. A window can retain valid segments on either side
-  of a gap. The gap prevents the two sides from joining.
+  offsets across all attempts, including split recovery. A window can retain
+  valid segments on either side of a gap. The gap prevents the two sides from
+  joining.
 - `skipped_utterances` counts windows suppressed in full, including unsuccessful
   recovery and invalid or out-of-order units at the shared recognizer boundary.
   Ordered zero-length units are valid.
