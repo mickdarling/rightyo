@@ -109,6 +109,7 @@ from rightyo.turn_merge import (
     owner_pause,
     tail_join,
 )
+from rightyo.whisper_worker import worker_executable
 
 BROWSER_LEASE_SECONDS = 15
 # Jev requests per demo session unless the session or configuration sets a cap. Live
@@ -733,6 +734,13 @@ class PrototypeConfig:
             )
             if not all(value.is_file() for value in values.values()):
                 raise ValueError
+            if transcriber.get("persistent_worker"):
+                try:
+                    worker_executable(values["whisper_executable"])
+                except (OSError, ValueError):
+                    raise WhisperConfigError(
+                        "Local Whisper worker executable unavailable"
+                    ) from None
             if end_of_turn is not None and not (
                 end_of_turn.python.is_file() and end_of_turn.model.is_file()
             ):
@@ -1731,6 +1739,9 @@ class PrototypeController:
                     whisper_model=self.config.whisper_model,
                     whisper_max_context=self.config.transcriber.get("max_context", 0),
                     whisper_prompt=self.config.transcriber.get("prompt"),
+                    whisper_persistent_worker=self.config.transcriber.get(
+                        "persistent_worker", False
+                    ),
                     diarization_library=self.config.diarization_library,
                     diarization_model=self.config.diarization_model,
                     provenance=(

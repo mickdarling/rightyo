@@ -43,6 +43,7 @@ from .contracts import PROVENANCE, Turn, WordAttribution, identifier, utterance_
 from .providers import Diarizer, Transcriber
 from .silero_vad import SpeechVad
 from .turn_merge import TurnMerger, complete_hold, merge_gap, owner_pause, tail_join
+from .whisper_worker import WhisperWorker, WorkerUnavailable
 
 SAMPLE_RATE = 16000
 FRAME_BYTES = 640  # 20 ms of mono signed little-endian PCM16
@@ -108,8 +109,12 @@ class WhisperConfigError(LiveAudioError):
     """A local decoder setting error safe to surface without the prompt."""
 
 
-def validate_whisper_options(max_context: int, prompt: str | None) -> None:
+def validate_whisper_options(
+    max_context: int, prompt: str | None, persistent_worker: bool = False
+) -> None:
     """Validate both the JSON backend spec and direct LiveConfig construction."""
+    if type(persistent_worker) is not bool:
+        raise WhisperConfigError("Whisper persistent_worker must be a boolean")
     if type(max_context) is not int or not 0 <= max_context <= 256:
         raise WhisperConfigError("Whisper max_context must be an integer from 0 to 256")
     if prompt is None:
@@ -292,11 +297,16 @@ class LiveConfig:
     asr_trace: AsrTrace | None = None
     whisper_max_context: int = 0
     whisper_prompt: str | None = field(default=None, repr=False)
+    whisper_persistent_worker: bool = False
 
     def __post_init__(self) -> None:
         identifier(self.session_id, "session_id")
         timeline_window(self.timeline_window_ms)
-        validate_whisper_options(self.whisper_max_context, self.whisper_prompt)
+        validate_whisper_options(
+            self.whisper_max_context, self.whisper_prompt, self.whisper_persistent_worker
+        )
+        if self.whisper_persistent_worker and self.transcriber is not None:
+            raise WhisperConfigError("A persistent worker requires the local Whisper transcriber")
         try:
             merge_gap(self.turn_merge_gap_ms)
         except ValueError:
@@ -1273,6 +1283,7 @@ class _RecognizerWindow:
     retry_errors: tuple[tuple[int, int], ...] = ()
     probability: float = 0.0
     tokens: int = 0
+    worker_failed: bool = False
 
     @property
     def all_bounds(self) -> bool:
@@ -1535,7 +1546,7 @@ def _recognizer_window(
 
 
 class WhisperCppTranscriber:
-    """The default `Transcriber`: the pinned whisper.cpp CLI, audio and JSON over pipes."""
+    """Local whisper.cpp, per-window CLI unless explicitly configured to keep weights hot."""
 
     recognizer_id = "whisper.cpp-live-window"
 
@@ -1543,10 +1554,21 @@ class WhisperCppTranscriber:
         if config.whisper_executable is None or config.whisper_model is None:
             raise LiveAudioError("Explicit existing runtimes and models are required")
         # Refused before any audio when no unwritable directory is available (fail closed).
-        recognizer_dir()
+        sandbox = recognizer_dir()
         self.config = config
+        self.worker = None
+        if config.whisper_persistent_worker:
+            try:
+                self.worker = WhisperWorker(config, sandbox, MAX_RESPONSE_BYTES)
+            except (OSError, ValueError):
+                raise WhisperConfigError("Local Whisper worker executable unavailable") from None
         # First-pass evidence is transferred to the input owner for ordered accounting.
         self._window: _RecognizerWindow | None = None
+
+    def close(self) -> None:
+        if self.worker is not None:
+            self.worker.reset(closing=True)
+        self._window = None
 
     def transcribe(
         self, pcm: bytes, register: Callable[[subprocess.Popen], None] | None = None
@@ -1554,8 +1576,25 @@ class WhisperCppTranscriber:
         started = time.monotonic()
         duration = len(pcm) // BYTES_PER_MS
         self._window = None
-        document = _transcribe(self.config, pcm, register)
-        window = _recognizer_window(document, duration, trace=self.config.asr_trace is not None)
+        trace = self.config.asr_trace is not None
+        if self.worker is None:
+            window = _recognizer_window(
+                _transcribe(self.config, pcm, register), duration, trace=trace
+            )
+        else:
+            try:
+                window = _recognizer_window(
+                    self.worker.decode(pcm, register), duration, trace=trace
+                )
+            except WorkerUnavailable:
+                # One ordered, independent CLI retry. Never wait for a second model
+                # load on the input thread. The next primary starts a new worker.
+                window = _RecognizerWindow([], {0}, worker_failed=True)
+            except (OSError, ValueError, RecursionError, subprocess.TimeoutExpired):
+                self.worker.reset()
+                window = None
+            if window is None:
+                raise LiveAudioError("Local recognizer failed") from None
         window.elapsed_ms = max(0, round((time.monotonic() - started) * 1000))
         self._window = window
         # The processor owns ordered accounting and optional background recovery.
@@ -1733,6 +1772,7 @@ class _WindowRecovery:
             retry.segments = initial.segments
             retry.reasons = tuple(a + b for a, b in zip(initial.reasons, retry.reasons))
             retry.retried = True
+            retry.worker_failed = initial.worker_failed
             retry.elapsed_ms = initial.elapsed_ms + max(
                 0, round((time.monotonic() - self.started) * 1000)
             )
@@ -1973,6 +2013,10 @@ class LiveProcessor:
         self._transcriber: Transcriber = _select(
             config.transcriber, WhisperCppTranscriber, config, "transcribe"
         )
+        # An injected local transcriber owns the same privacy and shutdown
+        # obligations, even when the outer config did not construct it.
+        worker = getattr(self._transcriber, "worker", None)
+        self._whisper_worker = worker if isinstance(worker, WhisperWorker) else None
         # Resolved through the module at call time so the default stays patchable.
         self._diarizer: Diarizer = _select(
             config.diarizer, lambda value: _Diarizer(value), config, "push"
@@ -2307,6 +2351,9 @@ class LiveProcessor:
         active = None
         uncertain = False
         with self._recovery_lock:
+            # Detach under the same lock as registration and packet admission.
+            # A later window must never be killed by an earlier privacy edge.
+            cleanup = self._whisper_worker.interrupt() if self._whisper_worker else None
             pending, self._pending_exit = self._pending_exit, None
             spans = self._recovery_privacy_spans
             if end is not None and spans and spans[-1] == [start, None]:
@@ -2327,8 +2374,14 @@ class LiveProcessor:
                 self._publishing,
             )
             for packet in {id(p): p for p in packets if p is not None}.values():
-                if (end is None or packet.offset * BYTES_PER_MS < end) and (
-                    (packet.offset + packet.duration_ms) * BYTES_PER_MS > start
+                # A warm session also aborts outstanding decoding at the on
+                # edge, even when the last public window ends exactly there.
+                abort = self._whisper_worker is not None and (
+                    packet is self._finalizing or (end is None and packet.retry_pending)
+                )
+                if abort or (
+                    (end is None or packet.offset * BYTES_PER_MS < end)
+                    and (packet.offset + packet.duration_ms) * BYTES_PER_MS > start
                 ):
                     packet.discarded = True
                     packet.retry_pending = False
@@ -2350,8 +2403,6 @@ class LiveProcessor:
                 for p in self._recoveries
                 if not p.discarded or (self._recovery and p is self._recovery.packet)
             )
-        if pending is not None and pending.resolve is not None:
-            pending.resolve(None)
         if active is not None:
             # cancel() sees the flag set above; explicitly take this owned child.
             with self._recovery_lock:
@@ -2359,6 +2410,10 @@ class LiveProcessor:
             if process is not None:
                 with contextlib.suppress(OSError):
                     process.kill()
+        if cleanup is not None:
+            cleanup()
+        if pending is not None and pending.resolve is not None:
+            pending.resolve(None)
         return uncertain
 
     def _discard_late_private_window_locked(self, packet: _FinalizedWindow) -> None:
@@ -2895,14 +2950,25 @@ class LiveProcessor:
             )
             self._finalizing = packet
             self._discard_late_private_window_locked(packet)
+            private = self._whisper_worker is not None and any(
+                end is None for _, end in self._recovery_privacy_spans
+            )
+        if self._whisper_worker is not None:
+            # Covers sessions started in Privacy Mode and unknown host predicates.
+            private |= self._heard_private(offset, offset + duration)
         try:
             # Preserve the replaceable transcriber's bytes contract. If a boundary
             # races this synchronous/native copy, the audit requires full forget.
-            units = (
-                []
-                if packet.discarded
-                else self._transcriber.transcribe(bytes(pcm), self._register_asr)
-            )
+            try:
+                units = (
+                    []
+                    if packet.discarded
+                    else self._transcriber.transcribe(bytes(pcm), self._register_asr)
+                )
+            except LiveAudioError:
+                if self._whisper_worker is None or not packet.discarded:
+                    raise
+                units = []
             window = getattr(self._transcriber, "_window", None)
             if isinstance(window, _RecognizerWindow):
                 self._transcriber._window = None
@@ -2920,6 +2986,8 @@ class LiveProcessor:
                 raise LiveAudioError("Audio session was stopped")
         finally:
             self._asr_process = None
+            if private:
+                self._whisper_worker.reset()
         if self._startup_status:
             # Preserve the ordinary onset pre-roll for the next run.
             start = max(0, len(self._utterance) - self._pre_roll.maxlen * FRAME_BYTES)
@@ -2959,7 +3027,9 @@ class LiveProcessor:
                     self._waiting and self._waiting[-1].overflow
                 )
                 invalid = (
-                    packet.window is not None and not packet.window.units and packet.window.rejected
+                    packet.window is not None
+                    and not packet.window.units
+                    and (packet.window.rejected or packet.window.worker_failed)
                 )
                 packet.recovery_depth = len(self._recoveries)
                 retry = not overflow and invalid and len(self._recoveries) < ASR_RECOVERY_WINDOWS
@@ -3047,7 +3117,10 @@ class LiveProcessor:
         if self.closed or self._recovery is not None or not self._recoveries:
             return
         recovery = _WindowRecovery(
-            self.config, self._recoveries[0], self._recovery_lock, self._recovery_shutdown
+            self._transcriber.config if self._whisper_worker is not None else self.config,
+            self._recoveries[0],
+            self._recovery_lock,
+            self._recovery_shutdown,
         )
         self._recovery = recovery
         recovery.start()
@@ -3271,7 +3344,8 @@ class LiveProcessor:
                 f" segments={window.segments} retry_segments={window.retry_segments}"
                 f" units={unit_count} repaired={window.repaired} rejected={window.rejected}"
                 f" reasons={','.join(map(str, window.reasons))}"
-                f" asr_elapsed_ms={window.elapsed_ms}",
+                + (" worker_failed=1" if window.worker_failed else "")
+                + f" asr_elapsed_ms={window.elapsed_ms}",
                 span=(offset, offset + packet.duration_ms),
             )
         elif (skipped or suppressed) and self.config.report is not None and not private:
@@ -3673,7 +3747,11 @@ class LiveProcessor:
 
     def _register_asr(self, process: subprocess.Popen) -> None:
         with self._recovery_lock:
-            stopped = self.closed
+            stopped = self.closed or (
+                self._whisper_worker is not None
+                and self._finalizing is not None
+                and self._finalizing.discarded
+            )
             if not stopped:
                 self._asr_process = process
         if stopped:
@@ -3701,6 +3779,8 @@ class LiveProcessor:
                 packet.release()
             self._waiting.clear()
             self._recoveries.clear()
+        if self._whisper_worker is not None:
+            self._whisper_worker.reset(closing=True)
         if pending is not None and pending.resolve is not None:
             pending.resolve(None)
         # Startup/publication cannot race this snapshot. Native cleanup and worker

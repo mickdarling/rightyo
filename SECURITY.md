@@ -21,6 +21,14 @@ Local ASR recovery also has bounded queued windows. Privacy boundaries zero owne
 mutable recovery PCM, drop intersecting held text/results, and cancel private retries;
 an unaccountable in-flight decoder copy requires full speaker forget.
 
+The [optional local Whisper helper](docs/prototype.md#optional-persistent-whisper-worker)
+keeps model weights resident across public windows. Each request uses fresh
+decoder state and wipes the helper's mutable input and sample arrays on success.
+Privacy changes and Stop kill the child, including a blocked decode. Private
+voice-exit processing leaves no resident helper. Runtime, allocator and device
+memory cannot be certified overwritten. Use only trusted local executables
+and public vocabulary because the prompt is visible in process arguments.
+
 The local Smart Turn and owner-verification workers zero their mutable private PCM,
 sample, feature and model output arrays. Each worker releases its request and serialized
 reply before reading again. Python cannot guarantee overwriting freed immutable data
