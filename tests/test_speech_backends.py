@@ -258,6 +258,16 @@ class ProtocolAndSelectionTests(unittest.TestCase):
         self.assertIs(transcribe.call_args.args[0], config)
         self.assertIs(transcribe.call_args.args[2], register)
 
+    def test_live_config_also_checks_whisper_options_without_json(self):
+        for options in (
+            {"whisper_max_context": True},
+            {"whisper_max_context": 257},
+            {"whisper_prompt": "Example"},
+            {"whisper_prompt": "Example\n", "whisper_max_context": 64},
+        ):
+            with self.subTest(options=options), self.assertRaises(LiveAudioError):
+                self.local_config(**options)
+
     def test_processor_uses_supplied_instances_or_factories_and_labels_turns(self):
         turns = []
         transcriber, diarizer = StubTranscriber(), StubDiarizer()
@@ -1717,6 +1727,96 @@ class ConfigurationSelectionTests(unittest.TestCase):
         self.assertIsNone(diarizer_factory(config.diarizer))
         explicit = self.local | {"transcriber": {"kind": "whisper.cpp"}}
         self.assertEqual(self.load(explicit).transcriber, {"kind": "whisper.cpp"})
+
+    def test_whisper_vocabulary_reaches_local_config_only(self):
+        prompt = "Authored Atlas, Café Orbit"
+        spec = {"kind": "whisper.cpp", "prompt": prompt, "max_context": 64}
+        config = self.load(self.local | {"transcriber": spec})
+        self.assertEqual(config.transcriber, spec)
+        self.assertFalse(config.hosted_speech)
+        release = threading.Event()
+
+        def processor(live, on_turn):
+            release.wait(3)  # A terminal error clears any undelivered started event.
+            raise LiveAudioError("stop before audio")
+
+        factory = Mock(side_effect=processor)
+        controller = PrototypeController(
+            config,
+            processor_factory=factory,
+            capture_factory=Mock(),
+            event_publisher=SpeechEvents(),
+        )
+        self.addCleanup(controller.close)
+        controller.start({"mode": "microphone"})
+        try:
+            started = controller.drain_events()[0]
+        finally:
+            release.set()
+        controller._audio_thread.join(3)
+        factory.assert_called_once()
+        live = factory.call_args.args[0]
+        self.assertIsNone(live.transcriber)
+        self.assertEqual((live.whisper_prompt, live.whisper_max_context), (prompt, 64))
+        self.assertEqual(
+            started["speech"], speech_summary({"kind": "whisper.cpp"}, config.diarizer)
+        )
+        for output in (
+            repr(config),
+            repr(live),
+            json.dumps(controller.snapshot()),
+            json.dumps(started),
+        ):
+            self.assertNotIn(prompt, output)
+
+    def test_only_local_whisper_accepts_bounded_vocabulary_and_context(self):
+        def load(**options):
+            return self.load(self.local | {"transcriber": {"kind": "whisper.cpp", **options}})
+
+        for context in (0, 1, 256):
+            self.assertEqual(load(max_context=context).transcriber["max_context"], context)
+        for context in (2, 256):
+            config = load(max_context=context, prompt="a" * 512)
+            self.assertEqual(config.transcriber["prompt"], "a" * 512)
+        for context in (-1, 257, True, False, 64.0, "64", None):
+            with (
+                self.subTest(context=context),
+                self.assertRaisesRegex(PrototypeError, "max_context"),
+            ):
+                load(max_context=context)
+        for options in ({}, {"max_context": 0}, {"max_context": 1}):
+            with (
+                self.subTest(options=options),
+                self.assertRaisesRegex(PrototypeError, "max_context") as error,
+            ):
+                load(prompt=KEY, **options)
+            self.assertNotIn(KEY, str(error.exception))
+        for prompt in (
+            None,
+            42,
+            ["word"],
+            "",
+            "   ",
+            "a" * 513,
+            KEY + "\x00",
+            KEY + "\t",
+            KEY + "\n",
+            KEY + "\r",
+            KEY + "\x7f",
+            KEY + "\u2028",
+            KEY + "\u202e",
+            KEY + "\ud800",
+        ):
+            with (
+                self.subTest(prompt=prompt),
+                self.assertRaisesRegex(PrototypeError, "prompt") as error,
+            ):
+                load(max_context=64, prompt=prompt)
+            self.assertNotIn(KEY, str(error.exception))
+        for spec in (self.hosted_transcriber, {"kind": "synthetic-authored", "utterances": ["Hi"]}):
+            for setting in ({"prompt": KEY}, {"max_context": 64}):
+                with self.assertRaisesRegex(LiveAudioError, "Unknown speech backend setting"):
+                    speech_backends.transcriber_spec(spec | setting)
 
     def test_hosted_kinds_are_selected_by_name_and_need_no_local_assets(self):
         raw = {

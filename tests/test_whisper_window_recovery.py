@@ -90,6 +90,147 @@ class WhisperWindowRecoveryTests(unittest.TestCase):
         for _ in range(72):  # WAIT at 1000 ms, hangover at 1440 ms
             processor.push_pcm16(SILENCE)
 
+    def test_exact_whisper_argv_on_first_pass_and_each_kind_of_retry(self):
+        prompt = "Café Orbit, O'Brien & Atlas"
+        prompted = {"whisper_prompt": prompt, "whisper_max_context": 64}
+        vocabulary = ["--max-context", "64", "--prompt", prompt]
+        for options, flags, rejected in (
+            ({}, ["--max-context", "0"], BAD),
+            ({"whisper_max_context": 256}, ["--max-context", "256"], BAD),
+            (prompted, vocabulary, segment(" runaway", 0, 30000)),
+            (prompted, vocabulary, segment(" reversed", 100, 0)),
+        ):
+            with self.subTest(flags=flags, rejected=rejected):
+                processor, turns, reports = self.processor(**options)
+                asset = str(processor.config.whisper_model.resolve())
+                expected = [
+                    asset,
+                    "--model",
+                    asset,
+                    "--file",
+                    "-",
+                    "--output-json-full",
+                    "--output-file",
+                    "-",
+                    "--no-prints",
+                    *flags,
+                    "--suppress-nst",
+                ]
+                child = Mock()
+                child.wait.return_value = 0
+                with (
+                    patch("rightyo.live_audio.recognizer_dir", return_value="/var/empty"),
+                    patch("rightyo.live_audio.subprocess.Popen", return_value=child) as launch,
+                    patch(
+                        "rightyo.live_audio._bounded_stdout",
+                        side_effect=[
+                            json.dumps(doc(rejected)).encode(),
+                            json.dumps(doc(GOOD)).encode(),
+                        ],
+                    ),
+                ):
+                    self.feed(processor)
+                    processor.finish()
+                self.assertEqual([call.args[0] for call in launch.call_args_list], [expected] * 2)
+                self.assertEqual([turn.text for turn in turns], ["RECOVERED_FIXTURE"])
+                self.assertNotIn(prompt, str(reports))
+
+    def test_prompt_is_absent_from_recognizer_timeout_and_exception_chain(self):
+        processor, _, _ = self.processor(whisper_prompt="Atlas", whisper_max_context=64)
+        with (
+            patch("rightyo.live_audio.recognizer_dir", return_value="/var/empty"),
+            patch("rightyo.live_audio.subprocess.Popen"),
+            patch(
+                "rightyo.live_audio._bounded_stdout",
+                side_effect=subprocess.TimeoutExpired(["--prompt", "Atlas"], 1),
+            ),
+            self.assertRaisesRegex(LiveAudioError, "^Local recognizer timed out$") as error,
+        ):
+            processor._transcriber.transcribe(VOICE)
+        self.assertIsNone(error.exception.__context__)
+
+    def test_prompted_runaway_segment_ends_cannot_bridge_adjacent_turns(self):
+        processor, turns, reports = self.processor(
+            whisper_prompt="Atlas", whisper_max_context=64, turn_merge_gap_ms=5000
+        )
+        runaway = doc(segment(" Atlas", 0, 30000))
+        with patch(
+            "rightyo.live_audio._transcribe",
+            side_effect=[doc(segment(" Before", 0, 100)), runaway, runaway, doc(GOOD)],
+        ) as decode:
+            self.feed(processor)
+            self.feed(processor)
+            self.settle(processor)
+            self.assertTrue(decode.call_args.args[0].padded)
+            self.feed(processor)
+            processor.finish()
+        self.assertEqual(decode.call_count, 4)
+        self.assertEqual([t.text for t in turns], ["Before", "RECOVERED_FIXTURE"])
+        self.assertEqual(processor.skipped_utterances, 1)
+        self.assertIn("outcome=lost window_id=2", reports[0])
+        self.assertIn("reasons=0,2,0,0,0,0", reports[0])
+        self.assertNotIn("Atlas", str(reports))
+
+    def test_privacy_exit_cancels_prompted_retry_and_discards_late_name(self):
+        processor, turns, reports = self.processor(
+            whisper_prompt="Atlas", whisper_max_context=64, private=lambda start, end: start < 1640
+        )
+        child, entered, release = Mock(), threading.Event(), threading.Event()
+
+        def decode(config, pcm, register):
+            if isinstance(config, LiveConfig):
+                return doc(GOOD if release.is_set() else BAD)
+            register(child)
+            entered.set()
+            release.wait(3)
+            return doc(segment(" Atlas", 0, 100))
+
+        with patch("rightyo.live_audio._transcribe", side_effect=decode):
+            processor.begin_privacy(0)
+            try:
+                self.feed(processor)
+                self.assertTrue(entered.wait(2))
+                worker = processor._recovery
+                original = worker.pcm
+                self.assertNotIn("Atlas", repr(worker.config))
+                self.assertEqual(processor.end_privacy(1640 * BYTES_PER_MS), (0, "privacy_unknown"))
+                child.kill.assert_called_once()
+                self.assertTrue(worker.cancelled.is_set())
+                self.assertFalse(any(original))
+            finally:
+                release.set()
+            self.settle(processor)
+            self.assertIsNone(worker.result)
+            self.feed(processor)
+            processor.finish()
+        self.assertEqual([t.text for t in turns], ["RECOVERED_FIXTURE"])
+        self.assertEqual(reports, [])
+
+    def test_prompt_never_supplies_a_name_for_empty_or_silent_audio(self):
+        processor, turns, reports = self.processor(
+            whisper_prompt="Atlas", whisper_max_context=64, private=lambda start, end: start < 200
+        )
+        with patch("rightyo.live_audio.subprocess.Popen") as launch:
+            self.assertEqual(processor._transcriber.transcribe(b""), [])
+            self.assertEqual(processor._transcriber.transcribe(SILENCE * 10), [])
+            processor.begin_privacy(0)
+            processor.push_pcm16(VOICE * 10)
+            processor.end_privacy(200 * BYTES_PER_MS)
+            # The privacy cutoff erases all speech from this still-open window.
+            for _ in range(100):
+                processor.push_pcm16(SILENCE)
+            processor.finish()
+        launch.assert_not_called()
+        self.assertEqual((turns, reports), ([], []))
+
+    def test_empty_prompted_decode_emits_nothing_and_never_retries(self):
+        processor, turns, reports = self.processor(whisper_prompt="Atlas", whisper_max_context=64)
+        with patch("rightyo.live_audio._transcribe", return_value=doc()) as decode:
+            self.feed(processor)
+            processor.finish()
+        decode.assert_called_once()
+        self.assertEqual((turns, reports), ([], []))
+
     def test_cap_continuation_recovers_with_trailing_silence_only_in_retry_wav(self):
         processor, turns, reports = self.processor(
             turn_merge_gap_ms=3000, end_of_turn=lambda pcm: 0.01, end_of_turn_silence_ms=1000
