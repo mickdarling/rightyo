@@ -298,6 +298,8 @@ class LiveConfig:
     whisper_max_context: int = 0
     whisper_prompt: str | None = field(default=None, repr=False)
     whisper_persistent_worker: bool = False
+    # A controller must publish the processor to Privacy/Stop before starting a child.
+    defer_whisper_prewarm: bool = False
 
     def __post_init__(self) -> None:
         identifier(self.session_id, "session_id")
@@ -1571,7 +1573,11 @@ class WhisperCppTranscriber:
         self._window = None
 
     def transcribe(
-        self, pcm: bytes, register: Callable[[subprocess.Popen], None] | None = None
+        self,
+        pcm: bytes,
+        register: Callable[[subprocess.Popen], None] | None = None,
+        *,
+        generation: int | None = None,
     ) -> list[dict[str, Any]]:
         started = time.monotonic()
         duration = len(pcm) // BYTES_PER_MS
@@ -1582,16 +1588,18 @@ class WhisperCppTranscriber:
                 _transcribe(self.config, pcm, register), duration, trace=trace
             )
         else:
+            if generation is None:
+                generation = self.worker.generation
             try:
                 window = _recognizer_window(
-                    self.worker.decode(pcm, register), duration, trace=trace
+                    self.worker.decode(pcm, register, generation=generation), duration, trace=trace
                 )
             except WorkerUnavailable:
                 # One ordered, independent CLI retry. Never wait for a second model
                 # load on the input thread. The next primary starts a new worker.
                 window = _RecognizerWindow([], {0}, worker_failed=True)
             except (OSError, ValueError, RecursionError, subprocess.TimeoutExpired):
-                self.worker.reset()
+                self.worker.reset(generation=generation)
                 window = None
             if window is None:
                 raise LiveAudioError("Local recognizer failed") from None
@@ -2116,6 +2124,23 @@ class LiveProcessor:
             config.turn_complete_hold_ms,
             config.turn_owner_pause_ms,
         )
+        if not config.defer_whisper_prewarm:
+            self.prewarm_whisper()
+
+    def prewarm_whisper(self, start_bytes: int = 0) -> None:
+        """Require an explicitly public interval, including after a positioned off."""
+        worker = self._whisper_worker
+        if worker is None or self.config.private is None:
+            return
+        with self._recovery_lock:
+            if self.closed or any(end is None for _, end in self._recovery_privacy_spans):
+                return
+            generation = worker.generation
+        # The host predicate can take a controller lock. An empty point at
+        # privacy-off still counts as private, so probe the next full millisecond.
+        start = (start_bytes + BYTES_PER_MS - 1) // BYTES_PER_MS
+        if not self._heard_private(start, start + 1):
+            worker.prewarm(generation=generation)
 
     @property
     def received_ms(self) -> int:
@@ -2466,6 +2491,7 @@ class LiveProcessor:
             )
             self._diarizer_private_frames = 0
             self._privacy_uncertain = False
+        self.prewarm_whisper(private_until_bytes)
         return count, reason
 
     def _diarizer_frame(self, frame: bytes, private: bool) -> bytes:
@@ -2950,6 +2976,7 @@ class LiveProcessor:
             )
             self._finalizing = packet
             self._discard_late_private_window_locked(packet)
+            generation = self._whisper_worker.generation if self._whisper_worker else None
             private = self._whisper_worker is not None and any(
                 end is None for _, end in self._recovery_privacy_spans
             )
@@ -2960,11 +2987,16 @@ class LiveProcessor:
             # Preserve the replaceable transcriber's bytes contract. If a boundary
             # races this synchronous/native copy, the audit requires full forget.
             try:
-                units = (
-                    []
-                    if packet.discarded
-                    else self._transcriber.transcribe(bytes(pcm), self._register_asr)
-                )
+                if packet.discarded:
+                    units = []
+                elif generation is not None and isinstance(
+                    self._transcriber, WhisperCppTranscriber
+                ):
+                    units = self._transcriber.transcribe(
+                        bytes(pcm), self._register_asr, generation=generation
+                    )
+                else:
+                    units = self._transcriber.transcribe(bytes(pcm), self._register_asr)
             except LiveAudioError:
                 if self._whisper_worker is None or not packet.discarded:
                     raise
@@ -2987,7 +3019,7 @@ class LiveProcessor:
         finally:
             self._asr_process = None
             if private:
-                self._whisper_worker.reset()
+                self._whisper_worker.reset(generation=generation)
         if self._startup_status:
             # Preserve the ordinary onset pre-roll for the next run.
             start = max(0, len(self._utterance) - self._pre_roll.maxlen * FRAME_BYTES)
@@ -3779,18 +3811,20 @@ class LiveProcessor:
                 packet.release()
             self._waiting.clear()
             self._recoveries.clear()
-        if self._whisper_worker is not None:
-            self._whisper_worker.reset(closing=True)
-        if pending is not None and pending.resolve is not None:
-            pending.resolve(None)
         # Startup/publication cannot race this snapshot. Native cleanup and worker
         # joins must stay outside the lock needed by registration and the finalizer.
         try:
-            if recovery is not None:
-                recovery.cancel()
-                recovery.join()
-            if process is not None:
-                _terminate(process)
+            try:
+                if self._whisper_worker is not None:
+                    self._whisper_worker.reset(closing=True)
+                if pending is not None and pending.resolve is not None:
+                    pending.resolve(None)
+            finally:
+                if recovery is not None:
+                    recovery.cancel()
+                    recovery.join()
+                if process is not None:
+                    _terminate(process)
         finally:
             with self._recovery_lock:
                 if recovery is not None and recovery.done.is_set() and self._recovery is recovery:

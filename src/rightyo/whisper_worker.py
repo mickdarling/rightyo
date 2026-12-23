@@ -80,16 +80,36 @@ def _exchange(process, pcm, limit, deadline, cancelled):
     return result
 
 
-def _reap(process):
+def _kill(process):
     with contextlib.suppress(OSError):
         process.kill()
-    process.stdin.close()
-    process.stdout.close()
-    process.wait(timeout=2)
+
+
+def _wait(process):
+    # TimeoutExpired.cmd contains the prompt. Never propagate it from teardown.
+    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+        process.wait(timeout=2)
+
+
+def _reap(process, *, boundary=False):
+    _kill(process)
+    for pipe in (process.stdin, process.stdout):
+        with contextlib.suppress(OSError, ValueError):
+            pipe.close()
+    if boundary:
+        # Normally SIGKILL settles immediately. Don't stall a host control
+        # transition on a slow OS wait for an already detached, killed child.
+        try:
+            process.wait(timeout=0.02)
+        except (subprocess.TimeoutExpired, OSError):
+            with contextlib.suppress(RuntimeError):
+                threading.Thread(target=_wait, args=(process,), daemon=True).start()
+    else:
+        _wait(process)
 
 
 class WhisperWorker:
-    """One lazy child per transcriber. Never hold the lock over I/O or registration."""
+    """One child per transcriber. Never hold the lock over I/O or registration."""
 
     def __init__(self, config, sandbox, limit):
         self._command = [
@@ -102,55 +122,156 @@ class WhisperWorker:
         self._limit = limit
         self._timeout = config.timeout_seconds
         self._cancelled = config.cancelled
-        self._lock = threading.Lock()
+        self._lock = threading.Condition()
         self._process = None
         self._busy = False
         self._closed = False
+        self._generation = 0
+        self._starter = None
+        self._pending = False
 
-    def reset(self, *, closing=False):
-        cleanup = self.interrupt(closing=closing)
+    @property
+    def generation(self):
+        with self._lock:
+            return self._generation
+
+    def reset(self, *, closing=False, generation=None):
+        cleanup = self.interrupt(closing=closing, generation=generation)
         if cleanup is not None:
             cleanup()
+        if closing:
+            with self._lock:
+                starter = self._starter
+            if starter is not None and starter is not threading.current_thread():
+                # Popen itself is not cancellable. A late return owns its own reap.
+                starter.join(timeout=0.05)
 
-    def interrupt(self, *, closing=False):
-        """Detach and kill at the boundary. Reap outside the owner's lifecycle lock."""
+    def interrupt(self, *, closing=False, generation=None):
+        """Invalidate even an unpublished spawn. Run cleanup outside lifecycle locks."""
         with self._lock:
+            if generation is not None and generation != self._generation:
+                return
             self._closed |= closing
+            self._generation += 1
+            self._pending = False
+            self._lock.notify_all()
             process, self._process = self._process, None
             if process is None:
                 return
-            with contextlib.suppress(OSError):
-                process.kill()
             # The I/O owner closes busy descriptors to avoid fd reuse races.
-            return None if self._busy else partial(_reap, process)
+            return partial(_kill, process) if self._busy else partial(_reap, process, boundary=True)
 
-    def _acquire(self):
+    def _spawn(self):
+        # The native helper loads weights before reading its first header.
+        # No synthetic audio, decoder state or protocol change is needed.
+        return subprocess.Popen(
+            self._command,
+            cwd=self._sandbox,
+            env={"PATH": os.defpath, "HOME": self._sandbox, "TMPDIR": self._sandbox},
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+        )
+
+    def prewarm(self, *, generation=None):
+        """Coalesce requests, including a new public interval during a cancelled spawn."""
         with self._lock:
-            if self._closed or self._busy:
-                raise ValueError
-            if self._process is not None and self._process.poll() is not None:
-                _reap(self._process)
-                self._process = None
-            if self._process is None:
-                self._process = subprocess.Popen(
-                    self._command,
-                    cwd=self._sandbox,
-                    env={"PATH": os.defpath, "HOME": self._sandbox, "TMPDIR": self._sandbox},
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    bufsize=0,
+            if self._closed or self._process is not None or self._pending:
+                return
+            if generation is not None and generation != self._generation:
+                return
+            self._pending = True
+            if self._starter is None:
+                self._starter = threading.Thread(
+                    target=self._warm, name="rightyo-whisper-prewarm", daemon=True
                 )
-            self._busy = True
-            return self._process
+                try:
+                    self._starter.start()
+                except RuntimeError:
+                    self._starter = None
+                    self._pending = False
 
-    def decode(self, pcm, register):
+    def _warm(self):
+        while True:
+            with self._lock:
+                self._lock.wait_for(lambda: not self._busy or not self._pending)
+                if not self._pending or self._process is not None:
+                    self._pending = False
+                    self._starter = None
+                    self._lock.notify_all()
+                    return
+                generation = self._generation
+            process = None
+            try:
+                if self._cancelled and self._cancelled():
+                    continue
+                if generation != self.generation:
+                    continue
+                process = self._spawn()
+                if process.poll() is not None:
+                    continue
+                with self._lock:
+                    if generation == self._generation:
+                        self._process = process
+                        process = None
+            except Exception:  # Best effort only. Leave the next decode free to start cold.
+                pass
+            finally:
+                if process is not None:
+                    _reap(process)
+                with self._lock:
+                    if generation == self._generation:
+                        self._pending = False
+
+    def _acquire(self, generation, deadline):
+        with self._lock:
+            if not self._lock.wait_for(
+                lambda: self._starter is None or generation != self._generation,
+                timeout=max(0, deadline - time.monotonic()),
+            ):
+                raise WorkerUnavailable
+            if self._closed or generation != self._generation:
+                raise InterruptedError
+            if self._busy:
+                raise ValueError
+            self._busy = True
+            process = self._process
+        try:
+            if process is not None and process.poll() is not None:
+                _reap(process)
+                process = None
+            if process is None:
+                if generation != self.generation:
+                    raise InterruptedError
+                try:
+                    process = self._spawn()
+                except OSError:
+                    raise WorkerUnavailable from None
+            with self._lock:
+                if generation != self._generation:
+                    raise InterruptedError
+                self._process = process
+            return process
+        except BaseException:
+            self._discard(process)
+            raise
+
+    def _discard(self, process):
+        if process is not None:
+            _reap(process)
+        with self._lock:
+            self._process = None
+            self._busy = False
+            self._lock.notify_all()
+
+    def decode(self, pcm, register, *, generation=None):
         if len(pcm) > 15 * 32000 or len(pcm) % 2:
             raise ValueError
         if not any(pcm):
             return {"transcription": []}
         deadline = time.monotonic() + self._timeout
-        process = self._acquire()
+        process = self._acquire(self.generation if generation is None else generation, deadline)
         success = False
         try:
             if register is not None:
@@ -164,6 +285,7 @@ class WhisperWorker:
                 if self._process is not process:
                     raise InterruptedError
                 self._busy = False
+                self._lock.notify_all()
                 success = True
             return result
         except (BrokenPipeError, TimeoutError):
@@ -173,8 +295,5 @@ class WhisperWorker:
                 raise InterruptedError from None
         finally:
             if not success:
-                with self._lock:
-                    self._process = None
-                    self._busy = False
-                _reap(process)
+                self._discard(process)
         raise WorkerUnavailable
