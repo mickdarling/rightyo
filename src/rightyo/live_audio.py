@@ -32,7 +32,7 @@ import unicodedata
 import wave
 import weakref
 from collections import deque
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from itertools import groupby
 from pathlib import Path
 from typing import Any, Callable, Iterator, NamedTuple
@@ -102,6 +102,30 @@ MAX_TIMELINE_SEGMENTS = TIMELINE_WINDOW_MS // 1000 * TIMELINE_SEGMENTS_PER_SECON
 
 class LiveAudioError(ValueError):
     """Sanitized failure: never embeds paths, PCM, transcripts, or native logs."""
+
+
+class WhisperConfigError(LiveAudioError):
+    """A local decoder setting error safe to surface without the prompt."""
+
+
+def validate_whisper_options(max_context: int, prompt: str | None) -> None:
+    """Validate both the JSON backend spec and direct LiveConfig construction."""
+    if type(max_context) is not int or not 0 <= max_context <= 256:
+        raise WhisperConfigError("Whisper max_context must be an integer from 0 to 256")
+    if prompt is None:
+        return
+    if (
+        not isinstance(prompt, str)
+        or len(prompt) > 512
+        or not prompt.isprintable()
+        or not prompt.strip()
+    ):
+        raise WhisperConfigError(
+            "Whisper prompt must be nonblank printable text up to 512 characters"
+        )
+    # whisper.cpp v1.9.4 reserves one context token for the previous-text marker.
+    if max_context < 2:
+        raise WhisperConfigError("Whisper prompt requires max_context of at least 2")
 
 
 def timeline_window(value: Any) -> int:
@@ -266,10 +290,13 @@ class LiveConfig:
 
     silero_vad: SpeechVad | None = None
     asr_trace: AsrTrace | None = None
+    whisper_max_context: int = 0
+    whisper_prompt: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         identifier(self.session_id, "session_id")
         timeline_window(self.timeline_window_ms)
+        validate_whisper_options(self.whisper_max_context, self.whisper_prompt)
         try:
             merge_gap(self.turn_merge_gap_ms)
         except ValueError:
@@ -1067,6 +1094,8 @@ class _RetryDecode:
     whisper_model: str | Path
     timeout_seconds: float
     padded: bool
+    whisper_max_context: int
+    whisper_prompt: str | None = field(repr=False)
 
 
 def _wav_bytes(pcm: bytes, *, padded: bool = False) -> bytes:
@@ -1126,6 +1155,10 @@ def _transcribe(
     can deadlock the other and a runaway recognizer is stopped at `MAX_RESPONSE_BYTES`.
     stderr goes to the null device, so it is never buffered and never blocks.
     """
+    # A privacy exit can wipe the only voice in an already-open window. Never
+    # give a prompted decoder empty or digitally silent input to complete.
+    if config.whisper_prompt is not None and not any(pcm):
+        return {"transcription": []}
     sandbox = recognizer_dir()
     deadline = time.monotonic() + config.timeout_seconds
     try:
@@ -1141,7 +1174,8 @@ def _transcribe(
                 "-",
                 "--no-prints",
                 "--max-context",
-                "0",
+                str(config.whisper_max_context),
+                *(["--prompt", config.whisper_prompt] if config.whisper_prompt is not None else []),
                 "--suppress-nst",
             ],
             cwd=sandbox,
@@ -1177,9 +1211,12 @@ def _transcribe(
             raise ValueError
         return document
     except subprocess.TimeoutExpired:
-        raise LiveAudioError("Local recognizer timed out") from None
+        message = "Local recognizer timed out"
     except (OSError, subprocess.CalledProcessError, ValueError, RecursionError):
-        raise LiveAudioError("Local recognizer failed") from None
+        message = "Local recognizer failed"
+    # TimeoutExpired and CalledProcessError can carry the entire argv, including
+    # the prompt. Keep them out of the exception chain as well as the message.
+    raise LiveAudioError(message) from None
 
 
 def _units(document: dict[str, Any], duration_ms: int) -> list[dict[str, Any]]:
@@ -1640,6 +1677,8 @@ class _WindowRecovery:
             config.whisper_model,
             min(config.timeout_seconds, ASR_REDECODE_SECONDS),
             packet.window.all_bounds,
+            config.whisper_max_context,
+            config.whisper_prompt,
         )
         self.started = self.expires = 0.0
         self.pcm = packet.pcm

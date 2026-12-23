@@ -496,8 +496,8 @@ Wall times including worker startup were 1.104 s for the persistent fundamental,
 
 ## Speech backends
 
-Recognition and speaker labelling are selected by two optional sections. Omitting them,
-as every existing configuration does, keeps the local runtimes above:
+Two optional sections select recognition and speaker labelling. Omitting both keeps
+the local defaults shown here.
 
 ```json
 {
@@ -505,6 +505,44 @@ as every existing configuration does, keeps the local runtimes above:
   "diarizer": {"kind": "nemotron.cpp"}
 }
 ```
+
+### Optional local Whisper vocabulary
+
+By default, each window runs with `--max-context 0` and no `--prompt`. To try a
+short, static list of terms with a separately provisioned `small.en` model, set
+the local `transcriber` section as follows.
+
+```json
+{
+  "transcriber": {
+    "kind": "whisper.cpp",
+    "prompt": "RightyO, Café Orbit, Atlas",
+    "max_context": 64
+  }
+}
+```
+
+Use an integer from 0 through 256 for `max_context`. A `prompt` requires an
+explicit value of at least 2. The pinned CLI ignores vocabulary at zero and
+reserves one token for a marker. Keep the list short because only the trailing
+tokens that fit the model's context budget can be used. Each window and its
+optional retry start a fresh process with the same settings. RightyO never
+adds previous turns to the prompt.
+
+Use nonblank, printable text up to 512 characters, without line breaks or
+control characters. **Use only public vocabulary.** The prompt is visible in
+local process arguments. Keep credentials and private text out of it. The
+configuration summary and diagnostics omit the prompt, but suggested words
+can appear in transcripts even when spoken words differ. Prompted decoding
+skips empty and all-zero audio. This cannot rule out false words on noise.
+
+**Avoid positive context with the `base.en` model in the setup example.**
+In an offline synthetic replay, prompted `base.en` returned 30-second ends
+for seven short windows. The [timestamp checks](#local-asr-recovery-and-optional-diagnostics)
+rejected those segments on both attempts. Unresolved windows break turn joins.
+Live accuracy has not been measured for this option.
+
+### Hosted alternatives
 
 The hosted alternatives are opt-in. Selecting one makes that side's local asset paths
 optional, and the lab or `listen` then refuses to start without `--allow-hosted`, which

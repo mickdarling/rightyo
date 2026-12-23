@@ -60,6 +60,7 @@ from rightyo.live_audio import (
     LiveConfig,
     LiveProcessor,
     RecognizerSandboxError,
+    WhisperConfigError,
     recognizer_dir,
     timeline_window,
 )
@@ -428,7 +429,7 @@ class PrototypeConfig:
     session_budget_seconds: int | None = None
     request_former: RequestForming | None = None
     # Validated `transcriber`/`diarizer` sections; the defaults are the local backends.
-    transcriber: dict[str, Any] = field(default_factory=lambda: transcriber_spec(None))
+    transcriber: dict[str, Any] = field(default_factory=lambda: transcriber_spec(None), repr=False)
     diarizer: dict[str, Any] = field(default_factory=lambda: diarizer_spec(None))
     # The optional `decision` section: hosted Jev decisions with their consent, for `listen`.
     hosted_decisions: bool = False
@@ -750,6 +751,8 @@ class PrototypeConfig:
                 raise ValueError
         except (DecisionConfigError, RetentionConfigError):
             raise
+        except WhisperConfigError as error:
+            raise PrototypeError(str(error)) from None
         except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
             raise PrototypeError(
                 "Prototype requires an existing local asset configuration"
@@ -1726,6 +1729,8 @@ class PrototypeController:
                     session_id=session,
                     whisper_executable=self.config.whisper_executable,
                     whisper_model=self.config.whisper_model,
+                    whisper_max_context=self.config.transcriber.get("max_context", 0),
+                    whisper_prompt=self.config.transcriber.get("prompt"),
                     diarization_library=self.config.diarization_library,
                     diarization_model=self.config.diarization_model,
                     provenance=(

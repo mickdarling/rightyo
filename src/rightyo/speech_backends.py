@@ -33,7 +33,9 @@ from rightyo.live_audio import (
     LiveAudioError,
     LiveConfig,
     NemotronCppDiarizer,
+    WhisperConfigError,
     WhisperCppTranscriber,
+    validate_whisper_options,
 )
 from rightyo.providers import Diarizer, Transcriber
 
@@ -1108,12 +1110,16 @@ def transcriber_spec(value: Any) -> dict[str, Any]:
         value,
         TRANSCRIBER_KINDS,
         {
-            "whisper.cpp": set(),
+            "whisper.cpp": {"prompt", "max_context"},
             "hosted-openai-compatible": {"endpoint", "model", "language", "timeout_seconds"},
             SYNTHETIC_KIND: {"utterances"},
         },
     )
-    if spec["kind"] == SYNTHETIC_KIND:
+    if spec["kind"] == "whisper.cpp":
+        if "prompt" in spec and spec["prompt"] is None:
+            raise WhisperConfigError("Omit the Whisper prompt setting to disable it")
+        validate_whisper_options(spec.get("max_context", 0), spec.get("prompt"))
+    elif spec["kind"] == SYNTHETIC_KIND:
         spec["utterances"] = _authored_script(spec.get("utterances"))
     elif spec["kind"] == "hosted-openai-compatible":
         spec["endpoint"] = _https_endpoint(spec.get("endpoint"), "Hosted transcriber")
