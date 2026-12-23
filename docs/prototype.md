@@ -563,8 +563,11 @@ transcriber. The helper must be executable beside the configured CLI.
 Omit the switch or set it to false to return to the default on next start.
 The Python package neither builds nor downloads the helper or its dependencies.
 
-- The first nonsilent window pays for startup. A session has at most one
-  resident helper, with fresh decoder state for each window. It uses the same
+- Live listening starts loading weights in the background when the session
+  is public and again on leaving Privacy Mode. A first window that arrives
+  during startup uses that same process and may still wait for the load.
+  No audio is sent to warm the model. A session has at most one resident
+  helper, with fresh decoder state for each window. It uses the same
   static prompt, context limit, token timing and segment checks as the CLI.
   The helper accepts at most 15 seconds of PCM per request through stdin.
   Its bounded JSON reply carries the request ID. No socket is opened.

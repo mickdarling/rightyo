@@ -1742,6 +1742,7 @@ class PrototypeController:
                     whisper_persistent_worker=self.config.transcriber.get(
                         "persistent_worker", False
                     ),
+                    defer_whisper_prewarm=True,
                     diarization_library=self.config.diarization_library,
                     diarization_model=self.config.diarization_model,
                     provenance=(
@@ -1813,6 +1814,8 @@ class PrototypeController:
                 self._processor = self._session_processor = processor
                 if hasattr(processor, "on_speakers_renewed"):
                     processor.on_speakers_renewed = self._speakers_renewed
+                if mode in LIVE_MODES and isinstance(processor, LiveProcessor):
+                    processor.prewarm_whisper()
             if mode == "microphone":
                 capture = self.capture_factory(self.config.microphone_helper)
                 with self._lock:

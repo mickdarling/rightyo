@@ -81,7 +81,8 @@ std::string decode(whisper_context *model, whisper_full_params params,
     if (segments < 0 || segments > 1000) throw std::length_error("segments");
     for (int i = 0; i < segments; ++i) {
         if (i) out += ',';
-        piece(out, whisper_full_get_segment_text_from_state(s, i),
+        const char *segment = whisper_full_get_segment_text_from_state(s, i);
+        piece(out, segment ? segment : "",
               whisper_full_get_segment_t0_from_state(s, i),
               whisper_full_get_segment_t1_from_state(s, i));
         out += ",\"tokens\":[";
@@ -90,12 +91,13 @@ std::string decode(whisper_context *model, whisper_full_params params,
         for (int j = 0; j < tokens; ++j) {
             if (j) out += ',';
             auto t = whisper_full_get_token_data_from_state(s, i, j);
-            std::string text = whisper_token_to_str(model, t.id);
+            const char *token = whisper_token_to_str(model, t.id);
+            std::string text = token ? token : "";
             // Byte-level tokens may split one UTF-8 character. Match CLI timing.
             while (j + 1 < tokens) {
                 auto next = whisper_full_get_token_data_from_state(s, i, j + 1);
                 auto suffix = whisper_token_to_str(model, next.id);
-                if ((suffix[0] & 0xc0) != 0x80) break;
+                if (!suffix || (suffix[0] & 0xc0) != 0x80) break;
                 text += suffix;
                 if (next.t1 >= 0) t.t1 = next.t1;
                 ++j;
@@ -122,7 +124,10 @@ int main(int argc, char **argv) try {
     params.token_timestamps = true;
     params.suppress_nst = true;
     params.no_context = true;
-    params.n_max_text_ctx = std::stoi(argv[2]);
+    const std::string context = argv[2];
+    size_t pos = 0;
+    params.n_max_text_ctx = std::stoi(context, &pos);
+    if (pos != context.size()) return 1;
     params.initial_prompt = argv[3];
     if (params.n_max_text_ctx < (argv[3][0] ? 2 : 0) || params.n_max_text_ctx > 256) return 1;
     auto options = whisper_context_default_params();
@@ -130,6 +135,7 @@ int main(int argc, char **argv) try {
     std::unique_ptr<whisper_context, decltype(&whisper_free)> model(
         whisper_init_from_file_with_params_no_state(argv[1], options), whisper_free);
     if (!model) return 1;
+    // Pre-warm relies on synchronous weight loading above, before any input.
     unsigned char header[8];
     while (read_exact(header, sizeof header)) {
         const auto size = little(header + 4);
