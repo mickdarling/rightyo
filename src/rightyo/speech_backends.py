@@ -1110,7 +1110,7 @@ def transcriber_spec(value: Any) -> dict[str, Any]:
         value,
         TRANSCRIBER_KINDS,
         {
-            "whisper.cpp": {"prompt", "max_context"},
+            "whisper.cpp": {"prompt", "max_context", "persistent_worker"},
             "hosted-openai-compatible": {"endpoint", "model", "language", "timeout_seconds"},
             SYNTHETIC_KIND: {"utterances"},
         },
@@ -1118,7 +1118,9 @@ def transcriber_spec(value: Any) -> dict[str, Any]:
     if spec["kind"] == "whisper.cpp":
         if "prompt" in spec and spec["prompt"] is None:
             raise WhisperConfigError("Omit the Whisper prompt setting to disable it")
-        validate_whisper_options(spec.get("max_context", 0), spec.get("prompt"))
+        validate_whisper_options(
+            spec.get("max_context", 0), spec.get("prompt"), spec.get("persistent_worker", False)
+        )
     elif spec["kind"] == SYNTHETIC_KIND:
         spec["utterances"] = _authored_script(spec.get("utterances"))
     elif spec["kind"] == "hosted-openai-compatible":

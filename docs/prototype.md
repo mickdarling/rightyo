@@ -525,8 +525,8 @@ the local `transcriber` section as follows.
 Use an integer from 0 through 256 for `max_context`. A `prompt` requires an
 explicit value of at least 2. The pinned CLI ignores vocabulary at zero and
 reserves one token for a marker. Keep the list short because only the trailing
-tokens that fit the model's context budget can be used. Each window and its
-optional retry start a fresh process with the same settings. RightyO never
+tokens that fit the model's context budget can be used. By default each window
+and its optional retry start a fresh process with the same settings. RightyO never
 adds previous turns to the prompt.
 
 Use nonblank, printable text up to 512 characters, without line breaks or
@@ -541,6 +541,47 @@ In an offline synthetic replay, prompted `base.en` returned 30-second ends
 for seven short windows. The [timestamp checks](#local-asr-recovery-and-optional-diagnostics)
 rejected those segments on both attempts. Unresolved windows break turn joins.
 Live accuracy has not been measured for this option.
+
+### Optional persistent Whisper worker
+
+The default remains one `whisper-cli` process per decode. To keep the model
+loaded between public windows, build the local helper from this checkout.
+Use a trusted whisper.cpp 1.9.4 source tree and its matching shared build
+with `whisper-cli` and `libwhisper` in `build/bin`. On a Mac with the command
+line tools installed, point `W` at that tree and run the following.
+
+```sh
+W=/absolute/path/to/whisper.cpp
+c++ -std=c++17 -O2 -I"$W/include" -I"$W/ggml/include" native/whisper_worker.cpp \
+  -L"$W/build/bin" -Wl,-rpath,"$W/build/bin" -lwhisper \
+  -o "$W/build/bin/rightyo-whisper-worker"
+```
+
+Keep `whisper_executable` pointing to the CLI. Set the JSON boolean
+`"persistent_worker": true` inside the local `"kind": "whisper.cpp"`
+transcriber. The helper must be executable beside the configured CLI.
+Omit the switch or set it to false to return to the default on next start.
+The Python package neither builds nor downloads the helper or its dependencies.
+
+- The first nonsilent window pays for startup. A session has at most one
+  resident helper, with fresh decoder state for each window. It uses the same
+  static prompt, context limit, token timing and segment checks as the CLI.
+  The helper accepts at most 15 seconds of PCM per request through stdin.
+  Its bounded JSON reply carries the request ID. No socket is opened.
+- A broken pipe or deadline retires the helper. The next window starts a new
+  one. The failed window can use one unpadded local CLI retry in the existing
+  bounded recovery queue. Timestamp failures keep the [usual recovery
+  rules](#local-asr-recovery-and-optional-diagnostics). Retries can overlap
+  the primary, so allow memory for a second model. Malformed replies fail
+  the session. No audio is sent to a hosted fallback.
+- Privacy changes kill the resident process and discard an in-flight primary.
+  Entry also cancels pending retries, including a public window ending at
+  that boundary. Local voice-exit checks may still run. Private or uncertain
+  windows leave no resident helper. Stop and EOF release it. Library callers
+  using `WhisperCppTranscriber` directly must call `close()` on teardown.
+
+This is an experimental local optimization for completed windows. It does
+not shorten the endpoint wait or establish live accuracy.
 
 ### Hosted alternatives
 

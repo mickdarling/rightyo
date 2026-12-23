@@ -2100,10 +2100,12 @@ that exchange. Python cannot guarantee overwriting freed immutable data or tempo
 allocations inside NumPy and ONNX Runtime.
 
 The local recognizer, diarizer and end-of-turn model still hear the audio in memory, in
-order to run (the open utterance's PCM). Nothing is written to disk, even briefly: the
-whisper.cpp transcriber, for every utterance whether private or not, takes the WAV on
-stdin (`--file -`) and returns its JSON on stdout (`--output-file -`), and runs with a working
-directory, `HOME` and `TMPDIR` in which this process cannot create a file: the first of
+order to run (the open utterance's PCM). No audio is written to disk. The default
+whisper.cpp CLI and all retries take WAV on stdin (`--file -`) and return JSON
+on stdout (`--output-file -`). The [optional persistent worker](prototype.md#optional-persistent-whisper-worker)
+takes framed PCM and returns one JSON line per request. It is killed on privacy
+changes and after private or uncertain windows. Both run with a working
+directory, `HOME` and `TMPDIR` in which this process cannot create a file, the first of
 `/var/empty` and `/proc` that is a real directory (checked with `lstat`, so a symlink is
 never used or probed) and in which an exclusive, no-follow create of an unpredictably
 named empty file is refused (EACCES, EPERM, EROFS or ENOENT). A create that succeeds
@@ -2424,8 +2426,9 @@ sessions own them: the slot is reserved atomically before any credential is load
 stalls cannot accumulate memory across restarts or through concurrent sessions.
 
 The current native implementation still uses conservative endpointing and completed
-Whisper windows. Persistent ASR, early attention, lower endpoint latency and other
-SDK adapters remain measured follow-ups, not requirements for this first tool.
+Whisper windows. The optional resident model changes the cost of decoding
+each window. Early attention, lower endpoint latency and other SDK adapters
+remain follow-ups.
 
 Refs [#46](https://github.com/mickdarling/rightyo/issues/46),
 [#43](https://github.com/mickdarling/rightyo/issues/43),
