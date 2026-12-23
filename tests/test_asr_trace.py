@@ -143,6 +143,67 @@ class AsrTraceTests(unittest.TestCase):
         self.assertIn("window_ids=2 ", self.lines[3])
         self.assertIn("release=loss", self.lines[3])
 
+    def test_split_trace_counts_contributing_segments_and_preserves_word_boundary(self):
+        processor = self.processor()
+        pcm = VOICE * 600
+        self.public(pcm)
+        word = segment("Second", 100, 200)
+        with patch(
+            "rightyo.live_audio._transcribe",
+            side_effect=[
+                doc(BAD),
+                doc(BAD),
+                doc(segment("First", 0, 5900)),
+                doc({**word, "tokens": [{**word, "p": 0.75}]}),
+            ],
+        ):
+            push(processor, pcm)
+            processor.finish()
+        self.drain()
+        self.assertEqual([t.text for t in self.turns], ["First Second"])
+        self.assertIn("outcome=salvaged", self.lines[0])
+        self.assertIn("retry_outcome=lost", self.lines[0])
+        self.assertIn("window_ids=1 start_ms=0 end_ms=6200", self.lines[1])
+        self.assertIn("mean_p=0.7500 segments=2", self.lines[1])
+
+    def test_both_halves_lost_reports_bounded_numeric_evidence_per_attempt(self):
+        reports = []
+        processor = self.processor(report=reports.append)
+        pcm = VOICE * 600
+        self.public(pcm)
+        padding = {
+            **segment(" PADDING_CANARY", 11000, 12100),
+            "tokens": [segment(" PADDING_CANARY", 12000, 12100)],
+        }
+        with patch(
+            "rightyo.live_audio._transcribe",
+            side_effect=[
+                doc(segment(" OVERSHOOT_CANARY", 10, 13500)),
+                doc(padding),
+                doc(segment(" LEFT_CANARY", 0, 30000)),
+                doc(segment(" RIGHT_CANARY", 6000, 10**30)),
+            ],
+        ) as decode:
+            push(processor, pcm)
+            processor.finish()
+        self.drain()
+        self.assertEqual(decode.call_count, 4)
+        self.assertEqual(self.turns, [])
+        self.assertEqual((processor.skipped_segments, processor.skipped_utterances), (4, 1))
+        self.assertEqual(len(reports), 1)
+        self.assertIn("asr_window outcome=lost window_id=1 start_ms=0 end_ms=12000", reports[0])
+        self.assertIn("units=0 repaired=0 rejected=4 reasons=0,4,0,0,0,0", reports[0])
+        self.assertIn("split_ms=6000 split_segments=1,1", reports[0])
+        self.assertNotIn("offsets_ms", reports[0])
+        self.assertEqual(len(self.lines), 1)
+        self.assertIn("outcome=lost segments=1 rejected=4 offsets_ms=+10/+1500", self.lines[0])
+        self.assertIn(
+            "retry_outcome=lost retry_segments=1 retry_offsets_ms=+11000/+100", self.lines[0]
+        )
+        self.assertIn("left_offsets_ms=+0/+24000 right_offsets_ms=+6000/+999999", self.lines[0])
+        self.assertIn("token_bounds=1", self.lines[0])
+        self.assertNotIn("CANARY", str(reports + self.lines))
+
     def test_smart_turn_closure_and_unchanged_observers(self):
         calls = []
         processor = self.processor(

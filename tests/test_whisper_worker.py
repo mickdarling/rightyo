@@ -14,6 +14,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from test_edge_attribution import Timeline
 from test_live_audio import SILENCE, VOICE, FakeDiarizer, document
 from test_prototype import FakeCapture, await_condition
 
@@ -450,6 +451,49 @@ class WorkerTests(unittest.TestCase):
         self.assertFalse(self.turns)
         self.assertEqual(p.skipped_segments, 2)
         self.assertEqual(p.skipped_utterances, 1)
+
+    def test_double_bounds_splits_original_pcm_and_preserves_stream_speaker_evidence(self):
+        self.install("bounds")
+        labelled = []
+        p = self.processor(
+            diarizer=Timeline((1200, 1600, 1), (6200, 6600, 2)),
+            on_labelled_spans=lambda uid, spans: labelled.append((uid, spans)),
+        )
+        # One second outside the window, then 240 ms of pre-roll. The quietest
+        # central frame is 5 s into the window, away from the midpoint.
+        left = SILENCE * 12 + VOICE * 238
+        right = SILENCE + VOICE * 349
+        pcm = SILENCE * 50 + left + right
+        attempts = []
+
+        def decode(config, data, register):
+            attempts.append((config, bytes(data)))
+            return [
+                document(end=30000),
+                document(240, 480, " First"),
+                document(260, 520, " Second"),
+            ][len(attempts) - 1]
+
+        with patch("rightyo.live_audio._transcribe", side_effect=decode):
+            for start in range(0, len(pcm), 32000):
+                p.push_pcm16(pcm[start : start + 32000])
+            p.finish()
+        self.assertEqual([data for _, data in attempts], [left + right, left, right])
+        self.assertEqual([c.padded for c, _ in attempts], [True, False, False])
+        self.assertTrue(all(c.whisper_max_context == 64 for c, _ in attempts))
+        self.assertTrue(all(c.whisper_prompt == SPEC["prompt"] for c, _ in attempts))
+        first, second, third = (c.timeout_seconds for c, _ in attempts)
+        self.assertTrue(0 < third <= second < first == 5)
+        self.assertEqual(
+            [(t.text, t.start_ms, t.end_ms, t.speaker_id) for t in self.turns],
+            [("First", 1240, 1480, "Speaker A"), ("Second", 6260, 6520, "Speaker B")],
+        )
+        self.assertEqual(labelled, [("live-1", ((1240, 1480),)), ("live-2", ((6260, 6520),))])
+        self.assertEqual([t.word_attribution.strict_word_count for t in self.turns], [1, 1])
+        self.assertTrue(all(t.exit_available is None for t in self.turns))
+        self.assertEqual((p.skipped_segments, p.skipped_utterances), (2, 0))
+        self.assertIn("outcome=redecoded window_id=1 start_ms=1000 end_ms=13000", self.reports[0])
+        self.assertIn("split_ms=5000 split_segments=1,1", self.reports[0])
 
     def test_privacy_aborts_inflight_even_at_exact_public_end_then_can_resume(self):
         self.install("hang")

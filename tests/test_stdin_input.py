@@ -688,6 +688,7 @@ class StdinProcessShutdownTests(unittest.TestCase):
             stderr=subprocess.PIPE,
             env=self.env,
         )
+        self.enterContext(process)  # Close both read pipes after the child and pumps finish.
         self.addCleanup(lambda: process.poll() is None and process.kill())
         # Drain both pipes on threads so no line buffered with another is lost and a
         # chatty child can never block on a full pipe.

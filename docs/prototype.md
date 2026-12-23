@@ -525,8 +525,8 @@ the local `transcriber` section as follows.
 Use an integer from 0 through 256 for `max_context`. A `prompt` requires an
 explicit value of at least 2. The pinned CLI ignores vocabulary at zero and
 reserves one token for a marker. Keep the list short because only the trailing
-tokens that fit the model's context budget can be used. By default each window
-and its optional retry start a fresh process with the same settings. RightyO never
+tokens that fit the model's context budget can be used. By default each decode
+starts a fresh process with the same settings. RightyO never
 adds previous turns to the prompt.
 
 Use nonblank, printable text up to 512 characters, without line breaks or
@@ -681,7 +681,7 @@ The confidence slider is an experiment setting, not a calibrated accuracy guaran
 ## Local ASR recovery and optional diagnostics
 
 When local whisper.cpp rejects every segment for out-of-bounds timestamps,
-its one recovery attempt appends 500 ms of zeros to the WAV on stdin. This moves
+its first retry appends 500 ms of zeros to the WAV on stdin. This moves
 the decoder edge by 50 whole 10 ms ticks without shifting any source sample.
 The choice is experimental. Synthetic tests exercise the control flow, and
 recovery rates on real speech remain unknown.
@@ -691,9 +691,20 @@ allowance clamps to the original end. On a padded retry, a segment or text token
 starting at or beyond that edge rejects the segment. No padding reaches the
 diarizer, speaker evidence, privacy checks or stream clock. Other all-invalid
 timestamp results retain the ordinary unpadded retry. Mixed results keep usable
-segments, and an empty initial decode requests no retry. Unresolved loss still
-breaks joins. Recovery keeps four slots and a timeout of at most five seconds per
-attempt. Privacy boundaries still cancel intersecting work.
+segments, and an empty initial decode requests no retry.
+
+If the padded retry also rejects every segment for bounds, a public window of
+at least 6 seconds gets one split. RightyO cuts the original audio at the quietest
+20 ms frame between 30% and 70% of its duration. Ties favor the midpoint. Each
+half gets at most one unpadded CLI decode within the same five-second recovery
+budget as the retry. Recovery still uses four queue slots. A privacy transition
+cancels the split, and private or uncertain windows never enter this step.
+
+Segment and text-token times must fit their own half. Valid units return to the
+original stream clock before speaker attribution. A missing half or rejected
+segment prevents joining across the loss. The `asr_window` diagnostic reports
+`outcome=lost` when no units survive. For splits, `split_ms` is the cut relative
+to the window start and `split_segments` gives the two decoder segment counts.
 
 For local whisper.cpp in ordinary `listen` microphone or stdin mode, the optional
 top-level boolean `"asr_trace": true` adds two records to child stderr. It defaults
@@ -705,6 +716,10 @@ to false and leaves the host event stream and decision log unchanged.
   result, counts and elapsed time. Times are stream milliseconds. For each
   attempt the first four rejected integer offset pairs show signed start relative
   to window start and end relative to window end, saturated at ±999999 ms.
+  On a split, `left_offsets_ms` and `right_offsets_ms` use each half's own edges.
+  A positive `token_bounds` counts segments rejected for text-token bounds
+  despite acceptable segment bounds. The retry result describes the whole-window
+  retry even when the split recovers speech.
   `queue_depth` samples waiting capture chunks at input acceptance and
   `recovery_depth` counts occupied retry slots before admission.
 - `asr_turn` links the numeric suffix of the final turn ID to its source
