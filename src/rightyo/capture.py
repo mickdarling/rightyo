@@ -30,7 +30,8 @@ class CaptureError(ValueError):
 class QueuedPcmCapture:
     """Carry the public privacy epoch alongside PCM until the controller accepts it.
 
-    read() still returns the original bytes. Only the diagnostic uses last_read_epoch.
+    read() still returns the original bytes. The controller uses last_read_epoch
+    to gate public ASR recovery, tracing and voiceprint diagnostics.
     """
 
     def __init__(self, queue_chunks):

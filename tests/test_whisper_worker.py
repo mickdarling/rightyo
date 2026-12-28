@@ -1,5 +1,6 @@
 """Synthetic PCM, real anonymous pipes and authored recognizer replies. No model required."""
 
+import io
 import json
 import select
 import shutil
@@ -10,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+import wave
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -17,6 +19,7 @@ from unittest.mock import Mock, patch
 from test_edge_attribution import Timeline
 from test_live_audio import SILENCE, VOICE, FakeDiarizer, document
 from test_prototype import FakeCapture, await_condition
+from test_whisper_window_recovery import RUNAWAY, timed_reply
 
 from rightyo.live_audio import (
     BYTES_PER_MS,
@@ -451,6 +454,46 @@ class WorkerTests(unittest.TestCase):
         self.assertFalse(self.turns)
         self.assertEqual(p.skipped_segments, 2)
         self.assertEqual(p.skipped_utterances, 1)
+
+    def test_short_worker_bounds_retry_wavs_preserve_original_samples_and_stream_offset(self):
+        self.install("bounds")
+        spans = []
+        p = self.processor(
+            diarizer=Timeline((1200, 1600, 1)),
+            on_labelled_spans=lambda uid, pieces: spans.append(pieces),
+        )
+        # One second before the window, then 240 ms pre-roll and 900 ms of voice.
+        pcm = SILENCE * 12 + VOICE * 45 + SILENCE * 72
+        reply = timed_reply(240)
+        waves = []
+
+        def inspect(_pipe, data):
+            with wave.open(io.BytesIO(data)) as wav:
+                waves.append(wav.readframes(wav.getnframes()))
+
+        child = Mock()
+        child.wait.return_value = 0
+        original = subprocess.Popen
+
+        def launch(argv, **kwargs):
+            # Only mock the CLI. The primary uses the authored pipe helper.
+            return child if argv[0] == str(self.cli.resolve()) else original(argv, **kwargs)
+
+        with (
+            patch("rightyo.live_audio.subprocess.Popen", side_effect=launch),
+            patch("rightyo.live_audio._feed", side_effect=inspect),
+            patch(
+                "rightyo.live_audio._bounded_stdout",
+                side_effect=[json.dumps(d).encode() for d in (RUNAWAY, reply)],
+            ),
+        ):
+            p.push_pcm16(SILENCE * 50)
+            for start in range(0, len(pcm), 32000):
+                p.push_pcm16(pcm[start : start + 32000])
+            p.finish()
+        self.assertEqual(waves, [pcm + bytes(ms * BYTES_PER_MS) for ms in (500, 1000)])
+        self.assertEqual([(t.start_ms, t.end_ms) for t in self.turns], [(1260, 1540)])
+        self.assertEqual(spans, [((1260, 1540),)])
 
     def test_double_bounds_splits_original_pcm_and_preserves_stream_speaker_evidence(self):
         self.install("bounds")
