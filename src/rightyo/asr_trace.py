@@ -1,4 +1,4 @@
-"""Optional child-stderr diagnostics for local ASR. No host events or audio storage."""
+"""Public capture coverage and optional local ASR diagnostics. No audio storage."""
 
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ def join_sources(first: tuple[Source, ...], second: tuple[Source, ...]) -> tuple
     return sources if len(sources) <= MAX_SOURCES else ()
 
 
-class AsrTrace:
+class CaptureCoverage:
     """One session. Only a contiguous run of positively stamped audio qualifies.
 
     The input owner updates coverage before each push. Checking the oldest source
@@ -49,15 +49,11 @@ class AsrTrace:
     privacy started and ended without advancing the processor's stream clock.
     """
 
-    def __init__(self, current_epoch: Callable[[], object | None], write=None):
+    def __init__(self, current_epoch: Callable[[], object | None]):
         self._current = current_epoch
-        self._write = _stderr if write is None else write
         self._epoch = None
         self._start = self._end = 0
         self.queue_depth = 0
-        self._pending = queue.Queue(maxsize=64)
-        self._thread = threading.Thread(target=self._drain, name="rightyo-asr-trace", daemon=True)
-        self._thread.start()
 
     def capture(self, start: int, end: int, epoch: object | None, depth: int) -> None:
         if epoch is None or epoch is not self._epoch or start != self._end:
@@ -76,6 +72,17 @@ class AsrTrace:
             and self._epoch is self._current()
             and self._start <= start < end <= self._end
         )
+
+
+class AsrTrace(CaptureCoverage):
+    """Only opt-in diagnostics need a queue and writer."""
+
+    def __init__(self, current_epoch: Callable[[], object | None], write=None):
+        super().__init__(current_epoch)
+        self._write = _stderr if write is None else write
+        self._pending = queue.Queue(maxsize=64)
+        self._thread = threading.Thread(target=self._drain, name="rightyo-asr-trace", daemon=True)
+        self._thread.start()
 
     def record(self, start: int, end: int, line: str) -> None:
         if self.public(start, end):

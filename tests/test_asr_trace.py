@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from test_live_audio import SILENCE, VOICE, FakeDiarizer
-from test_whisper_window_recovery import BAD, GOOD, doc, segment
+from test_whisper_window_recovery import BAD, GOOD, RUNAWAY, doc, segment, timed_reply
 
 from rightyo.asr_trace import AsrTrace
 from rightyo.capture import StdinPcmCapture
@@ -18,6 +18,7 @@ from rightyo.prototype import PrototypeConfig, PrototypeController, PrototypeErr
 from rightyo.tool_events import SpeechEvents
 
 WINDOW = VOICE * 10 + SILENCE * 72
+SHORT = VOICE * 9 + WINDOW  # 1,820 ms including hangover
 ASSET = Path(__file__)
 
 
@@ -165,6 +166,122 @@ class AsrTraceTests(unittest.TestCase):
         self.assertIn("retry_outcome=lost", self.lines[0])
         self.assertIn("window_ids=1 start_ms=0 end_ms=6200", self.lines[1])
         self.assertIn("mean_p=0.7500 segments=2", self.lines[1])
+
+    def test_short_trace_separates_padding_token_loss_from_fresh_decode(self):
+        processor = self.processor()
+        self.public(SHORT)
+        padded = {
+            **segment(" PADDING_CANARY", 10, 1900),
+            "tokens": [segment(" PADDING_CANARY", 1820, 1900)],
+        }
+        with patch(
+            "rightyo.live_audio._transcribe", side_effect=[RUNAWAY, doc(padded), timed_reply()]
+        ):
+            push(processor, SHORT)
+            processor.finish()
+        self.drain()
+        self.assertEqual([t.text for t in self.turns], ["Blue flag."])
+        window, turn = self.lines
+        self.assertIn("outcome=salvaged segments=1 rejected=2 offsets_ms=+0/+28180", window)
+        self.assertIn("retry_outcome=lost retry_segments=1 retry_offsets_ms=+10/+80", window)
+        self.assertIn("short_segments=1 short_offsets_ms=none token_bounds=1", window)
+        self.assertIn("window_ids=1 start_ms=20 end_ms=300", turn)
+        self.assertIn("mean_p=0.6250 segments=1", turn)
+        for value in ("CANARY", "Blue", "flag"):
+            self.assertNotIn(value, str(self.lines))
+
+    def test_short_loss_traces_three_original_window_errors(self):
+        processor = self.processor()
+        self.public(SHORT)
+        with patch("rightyo.live_audio._transcribe", return_value=RUNAWAY) as decode:
+            push(processor, SHORT)
+            processor.finish()
+        self.drain()
+        self.assertEqual(decode.call_count, 3)
+        self.assertEqual(self.turns, [])
+        self.assertEqual(len(self.lines), 1)
+        self.assertIn("outcome=lost segments=1 rejected=3", self.lines[0])
+        self.assertIn("short_segments=1 short_offsets_ms=+0/+28180", self.lines[0])
+        self.assertNotIn("CANARY", str(self.lines))
+
+    def test_short_fallback_refuses_unstamped_mixed_and_stale_capture(self):
+        epoch = self.events.capture_epoch
+        stale = object()
+        for first, rest in ((None, epoch), (stale, epoch), (stale, stale), (None, None)):
+            with self.subTest(first=first, rest=rest):
+                reports = []
+                processor = self.processor(report=reports.append)
+                pcm = SILENCE + SHORT
+                self.trace.capture(0, 2, first, 0)  # even one sample of pre-roll matters
+                self.trace.capture(2, len(pcm), rest, 0)
+                with patch(
+                    "rightyo.live_audio._transcribe", side_effect=[RUNAWAY, RUNAWAY, timed_reply()]
+                ) as decode:
+                    push(processor, pcm)
+                    processor.finish()
+                self.assertEqual(decode.call_count, 2)
+                self.assertEqual(reports, [])
+                self.assertEqual((processor.skipped_segments, processor.skipped_utterances), (0, 0))
+        self.drain()
+        self.assertEqual((self.turns, self.lines), ([], []))
+
+    def test_short_publication_rechecks_epoch_after_last_decode(self):
+        reports, spans = [], []
+        processor = self.processor(
+            report=reports.append, on_labelled_spans=lambda uid, pieces: spans.append(pieces)
+        )
+        self.public(SHORT)
+
+        def decode(config, pcm, register):
+            if getattr(config, "silence_ms", 0) != 1000:
+                return RUNAWAY
+            self.events.duck(True, now_ms=1820)
+            self.events.duck(False, now_ms=1820)
+            return timed_reply()
+
+        with patch("rightyo.live_audio._transcribe", side_effect=decode) as transcribe:
+            push(processor, SHORT)
+            processor.finish()
+        self.drain()
+        self.assertEqual(transcribe.call_count, 3)
+        self.assertEqual((self.turns, self.lines, reports, spans), ([], [], [], []))
+        self.assertEqual((processor.skipped_segments, processor.skipped_utterances), (0, 0))
+
+    def test_short_recovery_checks_capture_stamps_even_without_trace(self):
+        for mixed in (False, True):
+            with self.subTest(mixed=mixed):
+                events = SpeechEvents()
+                controller = PrototypeController(
+                    PrototypeConfig(*([ASSET] * 5)),
+                    event_publisher=events,
+                    audio_input=io.BytesIO(SHORT),
+                    audio_provenance="causal-replay",
+                )
+                self.addCleanup(controller.close)
+                enqueue = StdinPcmCapture._enqueue
+
+                def stamp(capture, data):
+                    if mixed and capture._stream.tell() == len(data):
+                        capture._chunk_epoch = None
+                    enqueue(capture, data)
+
+                with (
+                    patch("rightyo.prototype.recognizer_dir", return_value="/var/empty"),
+                    patch("rightyo.live_audio._Diarizer", FakeDiarizer),
+                    patch.object(StdinPcmCapture, "_enqueue", stamp),
+                    patch("rightyo.prototype.AsrTrace") as trace,
+                    patch(
+                        "rightyo.live_audio._transcribe",
+                        side_effect=[RUNAWAY, RUNAWAY, timed_reply()],
+                    ) as decode,
+                ):
+                    controller.start({"mode": "stdin"})
+                    controller._audio_thread.join(3)
+                    self.assertEqual(controller._phase, "complete")
+                trace.assert_not_called()
+                self.assertEqual(decode.call_count, 2 if mixed else 3)
+                stream = [e["turn"]["text"] for e in events.drain() if e["type"] == "transcript"]
+                self.assertEqual(stream, [] if mixed else ["Blue flag."])
 
     def test_both_halves_lost_reports_bounded_numeric_evidence_per_attempt(self):
         reports = []

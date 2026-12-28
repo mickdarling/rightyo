@@ -30,7 +30,7 @@ from rightyo.addressedness import (
     scene_text,
     unfinished_shaped,
 )
-from rightyo.asr_trace import AsrTrace
+from rightyo.asr_trace import AsrTrace, CaptureCoverage
 from rightyo.capture import (
     CaptureError,
     MacMicrophoneCapture,
@@ -1724,16 +1724,25 @@ class PrototypeController:
                 # The owner-only pause (#735) uses the same owner predicate.
                 owner = self._turn_owner()
             events = self._events
+            coverage = None
             if (
-                self.config.asr_trace
+                self.config.transcriber["kind"] == "whisper.cpp"
                 and mode in LIVE_MODES
                 and isinstance(events, SpeechEvents)
                 and events.duck_control
             ):
-                trace = AsrTrace(lambda: None if stop.is_set() else events.capture_epoch)
+
+                def current_epoch():
+                    return None if stop.is_set() else events.capture_epoch
+
+                if self.config.asr_trace:
+                    trace = AsrTrace(current_epoch)
+                else:
+                    coverage = CaptureCoverage(current_epoch)
             processor = self.processor_factory(
                 LiveConfig(
                     asr_trace=trace,
+                    asr_coverage=coverage,
                     session_id=session,
                     whisper_executable=self.config.whisper_executable,
                     whisper_model=self.config.whisper_model,
@@ -1981,7 +1990,10 @@ class PrototypeController:
         if (
             isinstance(capture, QueuedPcmCapture)
             and isinstance(events, SpeechEvents)
-            and (events.unlabelled_scorer is not None or self.config.asr_trace)
+            and (
+                events.unlabelled_scorer is not None
+                or (events.duck_control and self.config.transcriber["kind"] == "whisper.cpp")
+            )
         ):
 
             def snapshot():
@@ -2016,18 +2028,16 @@ class PrototypeController:
             # Read with the clock under the lock, so a change stamped after this chunk
             # never leaves a chunk heard in privacy in the speaker ring.
             private = self._private_audio()
-            if self.config.asr_trace and isinstance(processor, LiveProcessor):
-                trace = processor.config.asr_trace
-                if trace is not None:
-                    # Include the whole accepted chunk (even pre-roll and partial
-                    # frames). A missing stamp cannot certify a public window.
-                    epoch = getattr(self._capture, "last_read_epoch", None)
-                    trace.capture(
-                        self._received_bytes - len(pcm),
-                        self._received_bytes,
-                        None if private else epoch,
-                        getattr(self._capture, "queue_depth", -1),
-                    )
+            if isinstance(processor, LiveProcessor) and processor.asr_coverage is not None:
+                # Include the whole accepted chunk (even pre-roll and partial
+                # frames). A missing stamp cannot certify a public window.
+                epoch = getattr(self._capture, "last_read_epoch", None)
+                processor.asr_coverage.capture(
+                    self._received_bytes - len(pcm),
+                    self._received_bytes,
+                    None if private else epoch,
+                    getattr(self._capture, "queue_depth", -1),
+                )
             if (
                 isinstance(self._events, SpeechEvents)
                 and self._events.unlabelled_scorer is not None

@@ -539,8 +539,9 @@ skips empty and all-zero audio. This cannot rule out false words on noise.
 **Avoid positive context with the `base.en` model in the setup example.**
 In an offline synthetic replay, prompted `base.en` returned 30-second ends
 for seven short windows. The [timestamp checks](#local-asr-recovery-and-optional-diagnostics)
-rejected those segments on both attempts. Unresolved windows break turn joins.
-Live accuracy has not been measured for this option.
+rejected those segments on both attempts. That replay predates the additional
+short-window decode. Unresolved windows break turn joins. Live accuracy has
+not been measured for this option.
 
 ### Optional persistent Whisper worker
 
@@ -693,18 +694,46 @@ diarizer, speaker evidence, privacy checks or stream clock. Other all-invalid
 timestamp results retain the ordinary unpadded retry. Mixed results keep usable
 segments, and an empty initial decode requests no retry.
 
-If the padded retry also rejects every segment for bounds, a public window of
-at least 6 seconds gets one split. RightyO cuts the original audio at the quietest
+If the padded retry also fails bounds validation, a **public window from
+1,800 ms up to but excluding 6,000 ms** can get one final whole-window CLI
+decode. The lower limit matches the shortest possible part of a 6-second
+split. Each of the first two attempts must return exactly one segment.
+The first must start inside the audio and end more than 1,000 ms past it.
+The retry must do the same or fail because a text token starts at or beyond
+the original end.
+
+The final WAV uses the original samples followed by **1,000 ms total** of
+zeros. Only a fresh, single segment wholly inside the original window can
+recover the turn. Its timed tokens must reconstruct all the text without
+repairs or segment fallback. Spoken tokens must have positive duration and
+overlap the span from the first through the last active frame. An unresolved
+window still breaks joins. The original two rejected segments remain counted.
+Recovery cannot authenticate a privacy exit. In live `listen` sessions with
+privacy controls, the entire window including pre-roll must belong to the
+current public capture epoch, even when tracing is off.
+
+For public windows of at least 6 seconds, two all-bounds failures instead
+allow one split. RightyO cuts the original audio at the quietest
 20 ms frame between 30% and 70% of its duration. Ties favor the midpoint. Each
 half gets at most one unpadded CLI decode within the same five-second recovery
-budget as the retry. Recovery still uses four queue slots. A privacy transition
-cancels the split, and private or uncertain windows never enter this step.
+budget as the retry. The short-window decode shares that budget too. Recovery
+still uses four queue slots. Privacy entry cancels either fallback, and
+private or uncertain windows never enter either step.
 
 Segment and text-token times must fit their own half. Valid units return to the
 original stream clock before speaker attribution. A missing half or rejected
 segment prevents joining across the loss. The `asr_window` diagnostic reports
-`outcome=lost` when no units survive. For splits, `split_ms` is the cut relative
-to the window start and `split_segments` gives the two decoder segment counts.
+`outcome=lost` when no units survive and `outcome=redecoded` on successful
+recovery after a retry. When the short fallback runs, `short_segments` gives
+its segment count (zero also covers a failed or expired attempt). For splits,
+`split_ms` is the cut relative to the window start and `split_segments` gives
+the two decoder segment counts.
+
+The six `reasons` counts cover timestamp type, bounds, reversal, order,
+recovery failure or deadline, and queue or hold overflow, in that order.
+They sum across attempts. A bounds count alone cannot distinguish an invalid
+start, an excessive end or a token in padding. The optional trace below
+reports offsets for that diagnosis.
 
 For local whisper.cpp in ordinary `listen` microphone or stdin mode, the optional
 top-level boolean `"asr_trace": true` adds two records to child stderr. It defaults
@@ -716,10 +745,12 @@ to false and leaves the host event stream and decision log unchanged.
   result, counts and elapsed time. Times are stream milliseconds. For each
   attempt the first four rejected integer offset pairs show signed start relative
   to window start and end relative to window end, saturated at ±999999 ms.
+  For a final short-window decode, `short_offsets_ms` uses the original edges.
   On a split, `left_offsets_ms` and `right_offsets_ms` use each half's own edges.
   A positive `token_bounds` counts segments rejected for text-token bounds
-  despite acceptable segment bounds. The retry result describes the whole-window
-  retry even when the split recovers speech.
+  despite acceptable segment bounds. The retry result describes the 500 ms
+  padded retry when either fallback runs. The overall trace result is
+  `salvaged` when a fallback recovers speech.
   `queue_depth` samples waiting capture chunks at input acceptance and
   `recovery_depth` counts occupied retry slots before admission.
 - `asr_turn` links the numeric suffix of the final turn ID to its source

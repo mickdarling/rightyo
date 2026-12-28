@@ -47,6 +47,22 @@ def doc(*segments):
 
 BAD = segment(" UNUSABLE_FIXTURE", -500, 100)
 GOOD = segment(" RECOVERED_FIXTURE", 20, 180)
+RUNAWAY = doc(segment(" RUNAWAY_CANARY", 0, 30000))
+
+
+def timed_reply(offset=0):
+    return doc(
+        {
+            **segment(" Blue flag.", offset, offset + 340),
+            "tokens": [
+                {"text": "[_BEG_]"},
+                {**segment(" Blue", offset + 20, offset + 160), "p": 0.75},
+                {**segment(" flag", offset + 160, offset + 300), "p": 0.5},
+                segment(".", offset + 300, offset + 300),
+                {"text": "[_TT_30]"},
+            ],
+        }
+    )
 
 
 class WhisperWindowRecoveryTests(unittest.TestCase):
@@ -310,6 +326,137 @@ class WhisperWindowRecoveryTests(unittest.TestCase):
                 self.assertIs(decode.call_args.args[0].padded, padded)
                 self.assertEqual([(t.start_ms, t.end_ms) for t in turns], [(100, 1640)])
 
+    def test_short_double_bounds_recovers_only_fresh_original_clock_tokens(self):
+        # #387 durations, with authored offsets on either side of the existing clamp.
+        for duration in (3380, 3100, 2880, 4640, 2580, 1820, 1800, 5980):
+            with self.subTest(duration=duration):
+                processor, turns, reports = self.processor()
+                first = doc(segment(" FIRST_CANARY", 0, duration + 1010))
+                original = _recognizer_window(first, duration)
+                retry = _recognizer_window(RUNAWAY, duration, padded=True)
+                for attempt in (original, retry):
+                    self.assertEqual(attempt.reasons, (0, 1, 0, 0, 0, 0))
+                    self.assertEqual((attempt.units, attempt.repaired), ([], 0))
+                pcm = VOICE * (duration // 20 - 72) + SILENCE * 72
+                with patch(
+                    "rightyo.live_audio._transcribe", side_effect=[first, RUNAWAY, timed_reply()]
+                ) as decode:
+                    for start in range(0, len(pcm), 6400):
+                        processor.push_pcm16(pcm[start : start + 6400])
+                    processor.finish()
+                self.assertEqual(decode.call_count, 3)
+                _, padded, final = decode.call_args_list
+                self.assertEqual((padded.args[0].silence_ms, final.args[0].silence_ms), (500, 1000))
+                self.assertTrue(0 < final.args[0].timeout_seconds <= 5)
+                self.assertEqual(final.args[1], pcm)
+                self.assertEqual(b"".join(processor._diarizer.frames), pcm)
+                self.assertEqual(processor.received_ms, duration)
+                self.assertEqual(
+                    [(t.text, t.start_ms, t.end_ms, t.speaker_id) for t in turns],
+                    [("Blue flag.", 20, 300, "Speaker A")],
+                )
+                self.assertFalse(turns[0].recognition_complete)
+                self.assertIsNone(turns[0].exit_available)
+                self.assertEqual((processor.skipped_segments, processor.skipped_utterances), (2, 0))
+                self.assertIn("outcome=redecoded", reports[0])
+                self.assertIn("segments=1 retry_segments=1 units=2 repaired=0", reports[0])
+                self.assertIn("rejected=2 reasons=0,2,0,0,0,0 short_segments=1", reports[0])
+                self.assertNotIn("CANARY", str(reports))
+
+    def test_short_initial_end_clamp_keeps_multiple_units_without_retry(self):
+        for duration, count in ((2300, 4), (1300, 2), (2420, 6)):
+            with self.subTest(duration=duration):
+                tokens = [segment(" word", i * 100, i * 100 + 90) for i in range(count)]
+                reply = doc({**segment(" word" * count, 0, duration + 1000), "tokens": tokens})
+                processor, turns, reports = self.processor()
+                with patch("rightyo.live_audio._transcribe", return_value=reply) as decode:
+                    for _ in range(duration // 20):
+                        processor.push_pcm16(VOICE)
+                    processor.finish()
+                decode.assert_called_once()
+                self.assertEqual([t.text for t in turns], [(" word" * count).strip()])
+                self.assertIn("outcome=salvaged", reports[0])
+                self.assertIn(f"retry_segments=0 units={count} repaired=1 rejected=0", reports[0])
+
+    def test_short_fallback_uses_only_the_remaining_deadline(self):
+        processor, turns, reports = self.processor(timeout_seconds=2)
+
+        def decode(config, pcm, register):
+            if not isinstance(config, LiveConfig):
+                processor._recovery.started -= 2
+            return RUNAWAY
+
+        with patch("rightyo.live_audio._transcribe", side_effect=decode) as transcribe:
+            processor.push_pcm16(VOICE * 50)
+            processor.push_pcm16(VOICE * 41)
+            processor.finish()
+        self.assertEqual(transcribe.call_count, 2)
+        self.assertEqual(turns, [])
+        self.assertIn("outcome=lost", reports[0])
+        self.assertIn("reasons=0,2,0,0,1,0 short_segments=0", reports[0])
+
+    def test_short_fallback_requires_two_single_segment_end_failures(self):
+        for first, retry in (
+            (doc(BAD), RUNAWAY),
+            (RUNAWAY, doc(BAD)),
+            (doc(segment(" after", 1820, 30000)), RUNAWAY),
+            (RUNAWAY, doc(segment(" after", 1820, 2000))),
+            (doc(BAD, BAD), RUNAWAY),
+            (RUNAWAY, doc(BAD, BAD)),
+            (RUNAWAY, doc()),
+            (RUNAWAY, doc(segment(" reversed", 300, 100))),
+        ):
+            with self.subTest(first=first, retry=retry):
+                processor, turns, reports = self.processor()
+                with patch("rightyo.live_audio._transcribe", side_effect=[first, retry]) as decode:
+                    processor.push_pcm16(VOICE * 50)
+                    processor.push_pcm16(VOICE * 41)
+                    processor.finish()
+                self.assertEqual(decode.call_count, 2)
+                self.assertEqual(turns, [])
+                self.assertNotIn("short_segments", reports[0])
+
+    def test_untrusted_short_result_stays_a_loss_barrier(self):
+        def timed(*tokens, end=1820):
+            text = "".join(t["text"] for t in tokens)
+            return doc({**segment(text, 0, end), "tokens": list(tokens)})
+
+        for last in (
+            RUNAWAY,
+            doc(),
+            doc(GOOD),  # no token evidence
+            doc({**GOOD, "tokens": [segment(" mismatch", 20, 180)]}),
+            doc(*timed_reply()["transcription"], BAD),
+            timed(GOOD, end=1821),
+            timed(GOOD, segment(" padding", 1820, 2000)),
+            timed(GOOD, segment(" overrun", 200, 1821)),
+            timed(GOOD, segment(" hangover", 400, 640)),
+            timed(GOOD, segment(" point", 200, 200)),
+            timed(GOOD, segment(" reversed", 240, 220)),
+            timed(GOOD, segment(" overlap", 100, 200)),
+            timed(GOOD, segment(" invalid", False, 180)),
+            timed(GOOD, {"text": " untimed"}),
+            LiveAudioError("CANARY"),
+        ):
+            with self.subTest(last=last):
+                processor, turns, reports = self.processor(turn_merge_gap_ms=5000)
+                with patch(
+                    "rightyo.live_audio._transcribe",
+                    side_effect=[doc(GOOD), RUNAWAY, RUNAWAY, last, doc(GOOD)],
+                ) as decode:
+                    self.feed(processor)
+                    processor.push_pcm16(VOICE * 9)
+                    self.feed(processor)  # 380 ms voice + 1440 ms hangover
+                    self.settle(processor)
+                    self.feed(processor)
+                    processor.finish()
+                self.assertEqual(decode.call_count, 5)
+                self.assertEqual([t.text for t in turns], ["RECOVERED_FIXTURE"] * 2)
+                self.assertEqual(processor.skipped_utterances, 1)
+                self.assertIn("outcome=lost window_id=2", reports[0])
+                self.assertIn("short_segments=", reports[0])
+                self.assertNotIn("CANARY", str(reports))
+
     def test_split_rejects_padding_and_outside_tokens_without_bridging_gaps(self):
         processor, turns, reports = self.processor(turn_merge_gap_ms=5000)
         left = doc(
@@ -394,6 +541,58 @@ class WhisperWindowRecoveryTests(unittest.TestCase):
                 self.assertEqual(decode.call_count, 2)  # original local exit path only
                 self.assertEqual((turns, reports), ([], []))
                 self.assertEqual((processor.skipped_segments, processor.skipped_utterances), (0, 0))
+
+    def test_private_unknown_or_mixed_frame_cannot_start_short_fallback(self):
+        for verdict in (True, None, RuntimeError(), "frame"):
+            with self.subTest(verdict=verdict):
+
+                def private(start, end):
+                    if isinstance(verdict, Exception):
+                        raise verdict
+                    if verdict == "frame":
+                        return (start, end) == (0, 20)
+                    return verdict
+
+                processor, turns, reports = self.processor(private=private)
+                with patch(
+                    "rightyo.live_audio._transcribe", side_effect=[RUNAWAY, RUNAWAY, timed_reply()]
+                ) as decode:
+                    processor.push_pcm16(SILENCE + VOICE * 8)
+                    self.feed(processor)
+                    processor.finish()
+                self.assertEqual(decode.call_count, 2)
+                self.assertEqual((turns, reports), ([], []))
+                self.assertEqual((processor.skipped_segments, processor.skipped_utterances), (0, 0))
+
+    def test_privacy_at_exact_end_cancels_short_fallback_and_wipes_pcm(self):
+        processor, turns, reports = self.processor()
+        child, entered, release = Mock(), threading.Event(), threading.Event()
+
+        def decode(config, pcm, register):
+            if getattr(config, "silence_ms", 0) != 1000:
+                return RUNAWAY
+            register(child)
+            entered.set()
+            release.wait(5)
+            return timed_reply()
+
+        with patch("rightyo.live_audio._transcribe", side_effect=decode) as transcribe:
+            try:
+                processor.push_pcm16(VOICE * 9)
+                self.feed(processor)
+                self.assertTrue(entered.wait(2))
+                worker = processor._recovery
+                self.assertTrue(any(worker.pcm))
+                processor.begin_privacy(1820 * BYTES_PER_MS)
+                child.kill.assert_called_once()
+                self.assertTrue(worker.cancelled.is_set())
+                self.assertFalse(any(transcribe.call_args.args[1]))
+            finally:
+                release.set()
+            processor.finish()
+        self.assertIsNone(worker.result)
+        self.assertEqual((turns, reports), ([], []))
+        self.assertEqual(processor.buffered_audio_bytes, 0)
 
     def test_privacy_at_public_end_cancels_first_half_and_prevents_second(self):
         processor, turns, reports = self.processor()
