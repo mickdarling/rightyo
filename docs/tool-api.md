@@ -368,7 +368,24 @@ the range 0 to 5,000, and 0 turns joining off. A joined turn:
   label, and it is refused together with configured speaker roles, except
   [roles from live speaker identification](#roles-from-live-speaker-identification).
 
-A lone wake word is the other exception
+The local Whisper window can also split one sentence between two timeline labels
+([#391](https://github.com/mickdarling/rightyo/issues/391)). With merging and
+[live identification roles](#roles-from-live-speaker-identification) on, RightyO
+checks a switch within a single uninterrupted public recognition run when the first
+label is bound to an enrolled owner. Both pieces must have exclusive timeline coverage
+and the gap must be empty and at most 20 ms, within the merge gap. A conflicting
+binding or tentative match, playback, overlap or a stop phrase keeps the pieces apart.
+
+The local worker checks each piece separately against the same owner. Each needs
+`min_turn_seconds` of speech and every scoring window must reach `bind_threshold`
+and lead every other enrollment by at least 0.10. When configured, the stricter
+single-turn threshold and minimum apply. Missing audio, a binding or privacy change,
+or a check that fails or takes over two seconds preserves the boundary. A successful
+check produces one turn under the first label with inferred attribution. Both original
+labels remain in the word evidence. Only the first label's own audio contributes to
+its binding, and the check never binds the second label.
+
+A lone wake word has a separate rule
 ([#230](https://github.com/mickdarling/rightyo/issues/230)). The live window can finalize
 the name on its own at a comma pause ("Jarvis," then "are you there?"). The name alone is
 too short to identify the speaker, so it has no label, while the rest is labelled as the

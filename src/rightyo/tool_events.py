@@ -3808,6 +3808,22 @@ class SpeechEvents:
             for left, right in self._voiceprint_masks
         )
 
+    def owner_split_epoch(self, span):
+        """Only uninterrupted public input clear of playback can repair a label switch."""
+        with self._lock:
+            if (
+                not self._active
+                or self.heard_ducked(span)
+                or self._voiceprint_masked(span)
+                or self._playback_overlaps(span.start_ms, span.end_ms)
+                or (
+                    self.self_voice is not None
+                    and self.self_voice.overlaps_spoken_reply(span.start_ms, span.end_ms)
+                )
+            ):
+                return None
+            return self.capture_epoch
+
     def _offer_voiceprint(self, turn):
         # transcript() already excluded turns heard in privacy. Also exclude raw
         # input that waited in a capture queue across a change of privacy epoch.

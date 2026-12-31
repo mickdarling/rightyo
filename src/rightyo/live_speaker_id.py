@@ -26,7 +26,8 @@ Embedding runs on a dedicated worker thread behind a small bounded queue, never 
 audio thread: when the worker is busy, a turn is dropped and counted. A worker that fails
 is reported once and switches shadow identification off for the rest of the session; the
 normal live scoring stays asynchronous. After a renewal, unbound roles wait for their
-own score before publication; privacy controls and Stop remain responsive. Audio is never
+own score before publication. A possible mid-sentence owner label switch can also wait
+for an isolated check of both pieces. Neither check holds the controller lock. Audio is never
 written: the ring holds at most `RING_MS` of PCM in memory by default
 (`audio_retention.speaker_ring_seconds` sets it, #226) and is cleared when the session ends.
 
@@ -87,8 +88,7 @@ MAX_PRESENCE_SCORES = 64
 PresenceScore = bool | Literal["pending"] | None
 SELF_BIND_MARGIN = 0.10
 RECEIPT_MARGIN = SELF_BIND_MARGIN
-# A privacy-entry voice check (hailing-station #735) or a missing-head owner vocative
-# (#340) waits at most this long for the worker. An unfinished check refuses.
+# Synchronous voice checks wait at most this long for the worker. An unfinished check refuses.
 ENTRY_CHECK_TIMEOUT_S = 2.0
 ENTRY_CHECKS = 4
 PRIVATE_TURN_MAX_BYTES = 10 * SAMPLE_RATE * 2
@@ -207,6 +207,16 @@ class _ExitCheck:
         self.cancelled = False
         self.done = threading.Event()
         self.result = EntryScore(None, None, 0, "unavailable")
+
+
+@dataclass
+class _SplitCheck:
+    """Public ring offsets only. A match never binds either label."""
+
+    owner: str
+    spans: tuple[tuple[int, int], tuple[int, int]]
+    done: threading.Event = field(default_factory=threading.Event)
+    matched: bool = False
 
 
 class _EntryCheck:
@@ -546,6 +556,21 @@ def bind(state: LabelState, scores: dict[str, float], settings: SpeakerIdConfig)
     state.identity, state.score = best, score
 
 
+def _clear_match(scores: dict[str, float], identity: str, threshold: float) -> bool:
+    """One independently scored voice must win against every competing enrollment."""
+    best = scores.get(identity)
+    return (
+        best is not None
+        and math.isfinite(best)
+        and best >= threshold
+        and all(
+            math.isfinite(score) and best >= score + RECEIPT_MARGIN
+            for other, score in scores.items()
+            if other != identity
+        )
+    )
+
+
 def _quoted(label: str) -> str:
     """A session label in double quotes: labels may hold spaces but never quotes.
 
@@ -633,8 +658,10 @@ class ShadowSpeakerId:
         self._queue: queue.Queue[
             tuple[int, str, int, int, bytes, bool, str | None, bool, threading.Event | None]
         ] = queue.Queue(maxsize=queue_size)
-        # Privacy-entry voice checks (#735), taken before queued turns: a caller waits on one.
-        self._checks: queue.Queue[_EntryCheck | _ExitCheck] = queue.Queue(maxsize=ENTRY_CHECKS)
+        # Synchronous voice checks, taken before queued turns.
+        self._checks: queue.Queue[_EntryCheck | _ExitCheck | _SplitCheck] = queue.Queue(
+            maxsize=ENTRY_CHECKS
+        )
         self._ring = PcmRing(ring_ms)
         self._labels: dict[str, LabelState] = {}
         # Enrolled display names by identifier (hailing-station #434), for the voiceprints
@@ -788,14 +815,7 @@ class ShadowSpeakerId:
                 and self.binding(label) == ("bound", owner)
                 and scores is not None
                 and scores.keys() == self._compared
-                and owner in scores
-                and math.isfinite(scores[owner])
-                and scores[owner] >= self.settings.bind_threshold
-                and all(
-                    math.isfinite(score) and scores[owner] >= score + RECEIPT_MARGIN
-                    for identity, score in scores.items()
-                    if identity != owner
-                )
+                and _clear_match(scores, owner, self.settings.bind_threshold)
             )
 
     def first_bind_identity(self, label: str, utterance_id: str) -> str | None:
@@ -1137,7 +1157,9 @@ class ShadowSpeakerId:
                     pass
                 else:
                     try:
-                        if self._owners_unavailable(check.owners):
+                        if isinstance(check, _SplitCheck):
+                            self._check_split(embedder, prints, check)
+                        elif self._owners_unavailable(check.owners):
                             # A check queued during startup had no enrollment snapshot yet.
                             check.done.set()
                         elif isinstance(check, _ExitCheck):
@@ -1312,15 +1334,8 @@ class ShadowSpeakerId:
                     and not state.ever_bound
                     and not inferred
                     and utterance_id is not None
-                    and turn_score is not None
-                    and math.isfinite(turn_score)
-                    and turn_score >= self.settings.bind_threshold
                     and len(turn_scores) == len(prints)
-                    and all(
-                        math.isfinite(score) and turn_score >= score + RECEIPT_MARGIN
-                        for identity, score in turn_scores.items()
-                        if identity != state.identity
-                    )
+                    and _clear_match(turn_scores, state.identity, self.settings.bind_threshold)
                 ):
                     if len(self._first_binds) >= MAX_BINDING_RECEIPTS:
                         del self._first_binds[next(iter(self._first_binds))]
@@ -1365,6 +1380,55 @@ class ShadowSpeakerId:
     def _owners_unavailable(self, owners):
         compared = self._compared
         return compared is not None and compared.isdisjoint(owners)
+
+    def matches_owner_pieces(self, owner, spans) -> bool:
+        """Verify both sides of a public label switch without changing speaker evidence."""
+        if not self.active or not self.settings.roles or self._owners_unavailable((owner,)):
+            return False
+        check = _SplitCheck(owner, spans)
+        try:
+            self._offer(self._checks, check)
+        except queue.Full:
+            return False
+        if not check.done.wait(ENTRY_CHECK_TIMEOUT_S):
+            check.done.set()  # Cancel remaining work, even if the worker has started.
+            return False
+        return self.active and check.matched
+
+    def _check_split(self, embedder, prints, check: _SplitCheck) -> None:
+        # A strong prefix must never carry a guest's continuation over the threshold.
+        # Require the same margin over every other enrollment on every window (#391).
+        try:
+            if check.owner not in prints or len(check.spans) != 2:
+                return
+            threshold = self.settings.single_turn_bind_threshold
+            if threshold is None:
+                threshold, minimum = self.settings.bind_threshold, self.settings.min_turn_seconds
+            else:
+                minimum = self.settings.single_turn_bind_min_seconds
+            for start, end in check.spans:
+                if check.done.is_set() or not self.active:
+                    return
+                pcm, clipped = self._ring.span(start, end)
+                if clipped or not pcm:
+                    return
+                samples = speech(_samples(pcm))
+                if len(samples) < minimum * SAMPLE_RATE:
+                    return
+                for window in windows(samples):
+                    if check.done.is_set() or not self.active:
+                        return
+                    vector, _ = voiceprint(embedder.embed, window)
+                    if any(len(ref) != len(vector) for ref in prints.values()):
+                        return
+                    scores = {key: cosine(vector, ref) for key, ref in prints.items()}
+                    if not _clear_match(scores, check.owner, threshold):
+                        return
+            check.matched = True
+        except Exception:  # A failed probe leaves the original speaker boundary intact.
+            return
+        finally:
+            check.done.set()
 
     def entry_score(self, start_ms: int, end_ms: int, spans, owners) -> EntryScore:
         """A privacy-entry voice check (hailing-station #735, rightyo#250): the turn's own
@@ -1744,6 +1808,31 @@ class EnrolledRoles(ConfiguredPriorityProvider):
         binding = None if entry.state == "unbound" else (entry.state, entry.identity)
         expected = None if binding is None else (turn.utterance_id, turn.speaker_id, binding)
         return entry if self._resolved == expected else None
+
+    def verify_owner_split(self, first, second, spans) -> bool:
+        """A label switch needs a stable enrolled owner and independent voice evidence."""
+        source = self.source
+        if any(self.priority.configured_role(label) for label in (first, second)):
+            return False  # Explicit session labels are not enrollment evidence.
+        anchor = self._presence_snapshot(source, first)
+        tail = self._presence_snapshot(source, second)
+        if (
+            anchor is None
+            or anchor.state != "bound"
+            or self.priority.configured_role(anchor.identity) != "owner"
+            or anchor.self_bound
+            or tail is None
+            or tail.self_bound
+            or tail.epoch != anchor.epoch
+            or (tail.state in {"bound", "tentative"} and tail.identity != anchor.identity)
+        ):
+            return False
+        return (
+            source.matches_owner_pieces(anchor.identity, spans) is True
+            and self.source is source
+            and self._presence_snapshot(source, first) == anchor
+            and self._presence_snapshot(source, second) == tail
+        )
 
     def take_presence_score(self, label, utterance_id) -> PresenceScore:
         """Read only the scored turn's evidence, independent of the label's running mean."""
