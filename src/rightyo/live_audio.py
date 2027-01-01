@@ -318,6 +318,9 @@ class LiveConfig:
     verify_owner_split: (
         Callable[[str, str, tuple[tuple[int, int], tuple[int, int]]], bool] | None
     ) = None
+    # Snapshot the live enrollment role before adjacent public fragments are joined.
+    # The publisher still resolves the actual role from the current binding.
+    turn_role: Callable[[str], str] | None = None
 
     def __post_init__(self) -> None:
         identifier(self.session_id, "session_id")
@@ -369,6 +372,8 @@ class LiveConfig:
             raise LiveAudioError("Invalid owner predicate")
         if self.verify_owner_split is not None and not callable(self.verify_owner_split):
             raise LiveAudioError("Invalid owner split predicate")
+        if self.turn_role is not None and not callable(self.turn_role):
+            raise LiveAudioError("Invalid turn role lookup")
         if (
             type(self.word_label_coverage) not in (int, float)
             or not math.isfinite(self.word_label_coverage)
@@ -3985,6 +3990,32 @@ class LiveProcessor:
                 end = (group["end_ms"] - offset) * BYTES_PER_MS
                 self._emit(group, memoryview(pcm)[start:end])
             else:
+                if (
+                    group["speaker"] is None
+                    and not group["overlap"]
+                    and group.get("speaker_conflict") is not True
+                    and self._merger.wake_prefix(group["text"])
+                ):
+                    # Partial coverage can leave the prefix unlabelled despite a
+                    # different speaker in it or in the pause before the next group.
+                    end = group["end_ms"]
+                    if index + 1 < len(groups):
+                        end = max(end, groups[index + 1]["start_ms"])
+                    group.setdefault("speaker_conflict", set()).update(
+                        "Speaker " + _speaker_label(segment["speaker"])
+                        for segment in relevant
+                        if segment["start_ms"] < end and segment["end_ms"] > group["start_ms"]
+                    )
+                if (
+                    self.config.turn_role is not None
+                    and self.config.turn_merge_gap_ms
+                    and group["speaker_provenance"] == "diarization-timeline"
+                    and group["speaker"]
+                    and not group["overlap"]
+                    and group["start_ms"] >= self._unlabelled_before_ms
+                    and not self._heard_private(group["start_ms"], group["end_ms"])
+                ):
+                    group["role"] = self.config.turn_role(group["speaker"])
                 if self.config.asr_trace is not None:
                     group["asr_sources"] = packet.sources
                 self._merger.offer(group, complete=complete and index == len(groups) - 1)
@@ -4038,6 +4069,7 @@ class LiveProcessor:
             provenance=self.config.provenance,
             speaker_provenance=group["speaker_provenance"],
             word_attribution=attribution,
+            enrollment_join=group.get("enrollment_join", False) and group["speaker"] is not None,
             recognition_loss_end_ms=self._recognition_loss_end_ms,
             acoustic_span_ms=group.get("acoustic_span_ms"),
             exit_available=group.get("exit_available"),

@@ -1453,6 +1453,17 @@ class PrototypeController:
 
         return owner
 
+    def _timeline_role(self, label: str) -> str:
+        """Read a public, non-overlapping timeline label without consuming its binding."""
+        return self._enrolled_roles.role_of(
+            SimpleNamespace(
+                utterance_id=None,
+                speaker_id=label,
+                overlap=False,
+                speaker_provenance="diarization-timeline",
+            )
+        )
+
     def _owner_split_check(self):
         """Verify a public switch without holding any host lock during local scoring."""
         roles, events, stop = self._enrolled_roles, self._events, self._stop
@@ -1660,13 +1671,14 @@ class PrototypeController:
             # (so a mode change between the two cannot split them). Only a matched local exit
             # may score its isolated sentence, without ever offering it to shadow.turn.
             with self._lock:
-                # Snapshot public eligibility and epoch before scoring an unbound renewed
-                # label. Bound labels keep the normal asynchronous path.
+                # A warmup join replaces the first piece that would have supplied
+                # binding evidence for the next. Score its labelled spans once,
+                # before publication, as for an unbound label after renewal.
                 epoch = getattr(shadow, "epoch", None) if shadow is not None else None
                 scored_before = (
                     roles is not None
                     and type(epoch) is int
-                    and epoch > 0
+                    and (epoch > 0 or turn.enrollment_join)
                     and (shadow.binding(turn.speaker_id) or (None,))[0] != "bound"
                     and generation == self._generation
                     and not self._stop.is_set()
@@ -1833,6 +1845,7 @@ class PrototypeController:
                     # A lone wake word joins the owner's following sentence (#230).
                     turn_wake_word=wake_word,
                     turn_owner=owner,
+                    turn_role=self._timeline_role if self._enrolled_roles is not None else None,
                     verify_owner_split=self._owner_split_check(),
                     # The owner's own turns wait longer for a continuation (#735).
                     turn_owner_pause_ms=self.config.turn_owner_pause_ms,

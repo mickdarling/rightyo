@@ -418,8 +418,23 @@ and is decided once.
   without the hold: unobserved when it was judged complete or is not request-shaped,
   otherwise observed over `reply_wait_ms`, so speech after that window never counts as
   following it.
-- A stop phrase is never held or joined, and any other piece without a label behaves as
-  before.
+- A stop phrase is never held or joined.
+
+With the same wake-join settings, an unlabelled name followed by a single unfinished
+word such as “Jarvis, I” or “Jarvis, can” can also join a labelled continuation
+([#393](https://github.com/mickdarling/rightyo/issues/393)). It must start within
+500 ms of the prefix and within the merge gap, measured on the audio clock. Speech
+that started in time can finish later. Both pieces need session timeline provenance,
+with no overlap or conflicting speaker evidence. For this short prefix only, the
+continuation may still have an `unknown` enrollment role. The prefix is inferred,
+supplies no voice evidence and confers no owner authority.
+
+With live identification roles and merging on, consecutive pieces under the same
+timeline label can join across a change between `unknown` and `owner` within 20 ms
+and within the merge gap. Other role changes preserve the boundary. A complete
+cut at a window edge allows that frame for a continuation. If the label is still
+unbound, a warmup join waits for one score of its labelled spans before publication.
+The current binding determines the role. An unresolved label stays `unknown`.
 
 An end-of-turn model's "complete" does not skip the hold for a piece that looks cut off
 mid-request ([#199](https://github.com/mickdarling/rightyo/issues/199)). Such a piece
@@ -669,8 +684,9 @@ differences:
   that, or only `tentative`, is `unknown`, as is a turn without a label and any
   turn while identification is off or failed. A session label named in `speakers` keeps
   its configured role as before.
-- **First binding is asynchronous.** Before any speaker renewal, the identifier scores a
-  turn on its own thread after its transcript is emitted. A
+- **First binding is usually asynchronous.** Before any speaker renewal, except for
+  [warmup joins](#joined-turns), the identifier scores a turn on its own thread
+  after its transcript is emitted. A
   voice's first turns in a session are therefore `unknown` until its label has
   accumulated `bind_min_seconds` of speech (3 s by default) at or above `bind_threshold`;
   the turns after that carry the role. Optional `speaker_id.single_turn_bind_threshold`

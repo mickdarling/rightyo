@@ -78,6 +78,12 @@ the hold (unobserved when it was judged complete or is not request-shaped; other
 observed over the reply wait and frozen once that window has passed, so speech after it
 never counts as following the name). A stop phrase is never held or joined.
 
+For a name followed by one dangling word (#393), the continuation can instead
+have a still-unknown enrollment role. It must start within 500 ms. The inferred
+prefix supplies no speaker evidence. Public timeline fragments can carry role
+snapshots: a change is a boundary except for unknown/owner on the same label
+within one frame. Publication resolves the binding again after a warmup join.
+
 One more opt-in hold is for the owner only (hailing-station #735 R-1). With
 `owner_pause_ms` above 0 and `owner` set, a labelled, non-overlapping fragment whose label
 resolves to the owner role when it is held gets a longer pause: it is complete-held for
@@ -115,7 +121,7 @@ it: the gap ends there and the next speaker is `unattributed`.
 
 from __future__ import annotations
 
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from .addressedness import backchannel_shaped, observe_gap, reply_wait, request_shaped
 from .asr_trace import join_sources
@@ -129,6 +135,11 @@ from .contracts import MAX_TEXT_CHARS
 # continuation follows, since most of the gap has already passed at finalization.
 DEFAULT_TURN_MERGE_GAP_MS = 2000
 MAX_TURN_MERGE_GAP_MS = 5000
+
+# A split at the recognizer window edge can straddle the first enrollment (#393).
+WARMUP_GAP_MS = 20
+WAKE_PREFIX_GAP_MS = 500
+_PREFIX_ENDINGS = frozenset("i the a an can could would should will".split())
 
 
 def merge_gap(value: Any) -> int:
@@ -262,9 +273,8 @@ class TurnMerger:
         self._held_complete = False
         # Backchannels bridged while the turn is held, emitted right after it (#216).
         self._bridged: list[dict[str, Any]] = []
-        # Whether the held fragment is a lone unattributed wake word held for the
-        # owner's continuation (#230).
-        self._held_wake = False
+        # A lone name (#230) or a truncated wake prefix (#393).
+        self._held_wake: Literal["name", "prefix"] | None = None
         # The owner-only pause of the held fragment (#735): `owner_pause_ms` when it was
         # the owner's when it started being held, else 0.
         self._held_pause = 0
@@ -289,7 +299,7 @@ class TurnMerger:
         return self._hold_ms if self.holding else 0
 
     def _joinable(self, fragment: dict[str, Any]) -> bool:
-        return fragment["speaker"] is not None and not fragment["overlap"]
+        return bool(fragment["speaker"]) and not fragment["overlap"]
 
     def _hold_for(self, fragment: dict[str, Any]) -> int:
         hold = max(self.gap_ms, self.tail_join_ms) if self._joinable(fragment) else 0
@@ -301,14 +311,24 @@ class TurnMerger:
         """Whether a fragment is held to observe its post-turn gap (#96)."""
         return bool(self.reply_wait_ms) and self.shaped(fragment["text"])
 
-    def _wake_only(self, fragment: dict[str, Any]) -> bool:
-        """Whether a fragment is a lone wake word, unattributed, to hold for the owner (#230).
-
-        Its text is only a configured name (the predicate's judgement); it has no speaker
-        label and does not overlap. Off unless merging, `wake_word` and `owner` are all on.
-        """
-        evidence = fragment.get("speaker_conflict") or ()
+    def wake_prefix(self, text: str) -> bool:
+        """A configured name followed by just one dangling word, never a question."""
+        parts = text.rsplit(None, 1)
         return (
+            self.gap_ms > 0
+            and self.wake_word is not None
+            and len(parts) == 2
+            and not text.rstrip().endswith("?")
+            and _word_key(parts[1]) in _PREFIX_ENDINGS
+            and self._predicate(self.wake_word, parts[0])
+        )
+
+    def _wake_kind(
+        self, fragment: dict[str, Any], prefix: bool
+    ) -> Literal["name", "prefix"] | None:
+        """An unlabelled name or truncated prefix eligible for inferred attribution."""
+        evidence = fragment.get("speaker_conflict") or ()
+        if (
             self.gap_ms > 0
             and self.wake_word is not None
             and self.owner is not None
@@ -316,8 +336,19 @@ class TurnMerger:
             and not fragment["overlap"]
             and evidence is not True
             and len(evidence) < 2
-            and self._predicate(self.wake_word, fragment["text"])
-        )
+        ):
+            if self._predicate(self.wake_word, fragment["text"]):
+                return "name"
+            if prefix and fragment["speaker_provenance"] == "diarization-timeline":
+                return "prefix"
+        return None
+
+    def _complete_hold(self, fragment: dict[str, Any]) -> int:
+        # Even a "complete" cut at the window cap can be mid-sentence. This
+        # one-frame grace has already elapsed at an ordinary silence endpoint.
+        if fragment.get("role") in {"unknown", "owner"}:
+            return max(self.complete_hold_ms, min(self.gap_ms, WARMUP_GAP_MS))
+        return self.complete_hold_ms
 
     @staticmethod
     def _predicate(predicate: Callable[[Any], bool], value: Any) -> bool:
@@ -357,14 +388,17 @@ class TurnMerger:
         evidence = fragment.get("speaker_conflict") or ()
         return evidence is True or any(other != speaker for other in evidence)
 
-    def _owner_continues(self, fragment: dict[str, Any]) -> bool:
-        """Whether the owner's own labelled fragment continues the held wake word (#230).
-
-        Only the continuation's attribution counts: a guest's or an unknown speaker's
-        fragment, an unattributed or overlapping one, or one with another provenance is
-        never joined. The bounds of the gap path apply, with the merge gap only.
-        """
+    def _wake_continues(self, fragment: dict[str, Any]) -> bool:
+        """A lone name still needs an owner. Only a cut-off prefix allows warmup."""
         held = self._held
+        prefix = self._held_wake == "prefix"
+        if prefix and (
+            not fragment["speaker"]
+            or not 0 <= fragment["start_ms"] - held["end_ms"] <= WAKE_PREFIX_GAP_MS
+            or fragment.get("role") not in (None, "unknown", "owner")
+            or self._conflicts(fragment, fragment["speaker"])
+        ):
+            return False
         return (
             held is not None
             and self._joinable(fragment)
@@ -373,7 +407,22 @@ class TurnMerger:
             and fragment["start_ms"] - held["end_ms"] <= self.gap_ms
             and max(held["end_ms"], fragment["end_ms"]) - held["start_ms"] <= self.max_span_ms
             and len(held["text"]) + 1 + len(fragment["text"]) <= MAX_TEXT_CHARS
-            and self._predicate(self.owner, dict(fragment))
+            and (
+                (prefix and fragment.get("role") == "unknown")
+                or self._predicate(self.owner, dict(fragment))
+            )
+        )
+
+    def _warmup(self, held: dict[str, Any], fragment: dict[str, Any]) -> bool:
+        roles = {held.get("role"), fragment.get("role")}
+        return (
+            self.gap_ms > 0
+            and "unknown" in roles
+            and roles <= {"unknown", "owner"}
+            and bool(held["speaker"])
+            and held["speaker_provenance"] == "diarization-timeline"
+            and self._same_label(fragment, held)
+            and 0 <= fragment["start_ms"] - held["end_ms"] <= min(self.gap_ms, WARMUP_GAP_MS)
         )
 
     def _continues(self, fragment: dict[str, Any]) -> bool:
@@ -381,14 +430,17 @@ class TurnMerger:
         if held is None or not self._joinable(held) or self._conflicts(fragment, held["speaker"]):
             return False
         if self._joinable(fragment):
+            if held.get("role") != fragment.get("role") and not self._warmup(held, fragment):
+                return False
             # The same speaker continuing after a pause (the owner's pause, #735, if longer).
             gap = max(self.gap_ms, self._held_pause)
             if self._held_complete:
-                gap = max(gap, self.complete_hold_ms)
-            same = (fragment["speaker"], fragment["speaker_provenance"]) == (
-                held["speaker"],
-                held["speaker_provenance"],
-            )
+                if not self.complete_hold_ms and not self._held_pause:
+                    # Only the one-frame grace is keeping this complete turn open.
+                    gap = min(gap, WARMUP_GAP_MS)
+                else:
+                    gap = max(gap, self.complete_hold_ms)
+            same = self._same_label(fragment, held)
         elif self._held_complete:
             # A turn judged complete only takes the same labelled speaker's continuation.
             return False
@@ -444,14 +496,16 @@ class TurnMerger:
         if self._held_wake:
             # Only the owner's own sentence continues a lone wake word (#230); the owner
             # predicate is asked once per offered fragment.
-            if self._owner_continues(fragment):
+            if self._wake_continues(fragment):
                 # It keeps its own label and provenance and takes the name, starting
                 # where the name started; the name's own gap observation is dropped.
                 wake = self._held
-                self._held, self._held_wake = None, False
+                self._held, self._held_wake = None, None
                 self._extended, self._base_window = False, None
                 self._heard_ms = None
                 joined = dict(fragment)
+                if fragment.get("role") == "unknown":
+                    joined["enrollment_join"] = True
                 if "asr_sources" in fragment:
                     joined["asr_sources"] = join_sources(
                         wake["asr_sources"], fragment["asr_sources"]
@@ -469,6 +523,10 @@ class TurnMerger:
                 return
         elif self._continues(fragment):
             held = self._held
+            if self._warmup(held, fragment):
+                held["enrollment_join"] = True
+                if fragment.get("role") == "owner":
+                    held["role"] = "owner"
             joined = self._join_text(held["text"], fragment["text"], self._held_complete)
             complete = complete and not self._looks_unfinished(joined)
             if "strict_word_labels" in held:
@@ -530,12 +588,13 @@ class TurnMerger:
             # Backchannels bridged so far fall inside the joined turn: none followed it.
             for backchannel in self._bridged:
                 backchannel["inside"] = True
-            hold_complete = max(self.complete_hold_ms, self._held_pause)
+            base_complete = self._complete_hold(held)
+            hold_complete = max(base_complete, self._held_pause)
             if complete and hold_complete and not self._breaks(held["text"]):
                 # Judged complete again: wait the short hold for a further piece.
                 self._hold_ms, self._held_complete = hold_complete, True
                 self._extended, self._base_window = False, None
-                self._base_hold, self._base_passed = self.complete_hold_ms, False
+                self._base_hold, self._base_passed = base_complete, False
                 return
             if complete or self._breaks(held["text"]):
                 # The recognizer split the stop phrase itself ("never" + "mind"): emit
@@ -544,27 +603,32 @@ class TurnMerger:
                 self.flush(reason="complete" if complete else "break")
             return
         self._release(fragment, reason="following")
+        prefix = self.wake_prefix(fragment["text"])
         complete = complete and not self._looks_unfinished(fragment["text"])
+        if prefix and self._joinable(fragment):
+            complete = False
         # The owner's own longer pause (#735); 0 for everyone else and while it is off.
         pause = self._owner_pause_for(fragment, asked)
+        base_complete = self._complete_hold(fragment)
         held_complete = (
             complete
-            and bool(self.complete_hold_ms or pause)
+            and bool(base_complete or pause)
             and self._joinable(fragment)
             # Utterance-local labels never match the next utterance's: no join is possible.
             and fragment["speaker_provenance"] == "diarization-timeline"
         )
-        wake = self._wake_only(fragment)
+        wake = self._wake_kind(fragment, prefix)
         extended, base_window = False, None
-        base_hold = self.complete_hold_ms if held_complete else 0
+        base_hold = base_complete if held_complete else 0
         if held_complete:
-            hold = max(self.complete_hold_ms, pause)
+            hold = max(base_complete, pause)
         elif wake:
             # A lone wake word waits the merge gap for the owner's sentence, even when
             # judged complete. Its gap is observed over the window it would have had
             # without this hold, if any, so its evidence is unchanged (#96).
             window = 0 if complete else self._hold_for(fragment)
-            hold = max(self.gap_ms, window)
+            wake_gap = min(self.gap_ms, WAKE_PREFIX_GAP_MS) if wake == "prefix" else self.gap_ms
+            hold = max(wake_gap, window)
             extended, base_window = True, window or None
         else:
             hold = 0 if complete else self._hold_for(fragment)
@@ -703,7 +767,7 @@ class TurnMerger:
         held, self._held = self._held, None
         heard, self._heard_ms = self._heard_ms, None
         held_complete, self._held_complete = self._held_complete, False
-        self._held_wake, self._held_pause = False, 0
+        self._held_wake, self._held_pause = None, 0
         self._base_hold, self._base_passed = 0, False
         extended, self._extended = self._extended, False
         base_window, self._base_window = self._base_window, None
@@ -770,7 +834,7 @@ class TurnMerger:
         self._held = None
         self._heard_ms = None
         self._held_complete = False
-        self._held_wake = False
+        self._held_wake = None
         self._held_pause = 0
         self._base_hold, self._base_passed = 0, False
         self._extended = False
