@@ -3670,7 +3670,7 @@ class LiveProcessor:
             self._merger.flush(reason="loss")
         self._merger.due(packet.through_ms, None)
 
-    def _join_owner_split(self, first, second, timeline) -> bool:
+    def _join_owner_split(self, first, second, timeline, units) -> bool:
         """Repair one verified label change inside an uninterrupted public ASR run."""
         verify = self.config.verify_owner_split
         gap = second["start_ms"] - first["end_ms"]
@@ -3704,12 +3704,12 @@ class LiveProcessor:
             ):
                 return False
         if gap and any(
-            s["start_ms"] < second["start_ms"] and s["end_ms"] > first["end_ms"]
-            for s in timeline
+            s["start_ms"] < second["start_ms"] and s["end_ms"] > first["end_ms"] for s in timeline
         ):
             return False
-        prefix = first["text"].rstrip()
-        text = prefix + " " + second["text"].lstrip()
+        # A whitespace-only unit can be absent from both groups. Preserve the
+        # recognizer's entire run, trimming only the outer publication padding.
+        text = "".join(unit["text"] for unit in units).strip()
         if len(text) > MAX_TEXT_CHARS:
             return False
         spans = ((first["start_ms"], first["end_ms"]), (second["start_ms"], second["end_ms"]))
@@ -3718,12 +3718,19 @@ class LiveProcessor:
                 return False
         except Exception:  # Unavailable speaker evidence preserves the original boundary.
             return False
-        # Keep both original word labels and only the first label's diarized head.
+        # A word straddling different strict labels counts once, as inferred.
+        head = len(first["text"].strip())
+        labels = first["strict_word_labels"]
+        tail = second["strict_word_labels"]
+        if not text[head].isspace():
+            labels[-1] = None
+            tail = tail[1:]
+        labels.extend(tail)
+        # Keep only the first label's diarized head.
         # _labelled_spans below still excludes the other label's audio (#148).
         first["text"] = text
-        first["diarized_head"] = len(prefix)
+        first["diarized_head"] = head
         first["end_ms"] = second["end_ms"]
-        first["strict_word_labels"].extend(second["strict_word_labels"])
         first["inferred"] = True
         return True
 
@@ -3904,7 +3911,7 @@ class LiveProcessor:
                 and provenance == "diarization-timeline"
                 and not loss_before
                 and not loss_after
-                and self._join_owner_split(*groups, relevant)
+                and self._join_owner_split(*groups, relevant, units)
             ):
                 groups.pop()
                 spoken_span = None  # Never make a split window eligible for a private exit.

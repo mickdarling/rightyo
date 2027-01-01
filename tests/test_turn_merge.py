@@ -1696,7 +1696,7 @@ class DecisionPathTests(unittest.TestCase):
         pcm=None,
         switch_ms=None,
         diarizer=None,
-        transcriber=None,
+        transcriber_backend=None,
         shadow=None,
         captured=None,
         start_private=False,
@@ -1716,7 +1716,7 @@ class DecisionPathTests(unittest.TestCase):
             if captured is not None:
                 captured.append(config)
             backends = {
-                "transcriber": transcriber or ScriptedTranscriber(texts),
+                "transcriber": transcriber_backend or ScriptedTranscriber(texts),
                 "diarizer": diarizer or ScriptedDiarizer(switch_ms),
             }
             return LiveProcessor(replace(config, **backends), callback)
@@ -1781,7 +1781,7 @@ class DecisionPathTests(unittest.TestCase):
                 + tone(1.6, GUEST_F0 if guest else OWNER_F0)
                 + SILENCE * 100
             ),
-            transcriber=Units((" Haili, can you check", 0, 1800), (" " + tail, start, end)),
+            transcriber_backend=Units((" Haili, can you check", 0, 1800), (" " + tail, start, end)),
             diarizer=Timeline((0, 1900 if overlap else 1800, 5), (start, end, 1)),
             conversation={"require_guest_address": True},
             speakers={"owner": ["owner"]},

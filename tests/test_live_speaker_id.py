@@ -26,7 +26,7 @@ from test_edge_attribution import SPEECH, Timeline, Units
 from test_turn_merge import fragment
 
 from rightyo.asr_trace import CaptureCoverage
-from rightyo.contracts import SpeakerPriority, Turn
+from rightyo.contracts import SpeakerPriority, Turn, WordAttribution
 from rightyo.live_audio import (
     FRAME_BYTES,
     LiveAudioError,
@@ -1099,6 +1099,36 @@ class LabelledSpanTests(unittest.TestCase):
         self.assertEqual(current.text, "Check the time")
         self.assertEqual(inferred, [current.utterance_id])
         self.assertEqual(spans[current.utterance_id], ((0, 500),))
+
+    def test_owner_switch_inside_a_word_preserves_text_and_counts_the_word_once(self):
+        turns, spans, inferred = self.run_live(
+            Units((" Turn on the bed", 0, 600), ("room light", 600, 1000)),
+            Timeline((0, 600, 5), (600, 1000, 1)),
+            turn_merge_gap_ms=1000,
+            verify_owner_split=MagicMock(return_value=True),
+        )
+        (current,) = turns
+        self.assertEqual(current.text, "Turn on the bedroom light")
+        self.assertEqual(current.speaker_id, "Speaker E")
+        # Only "bedroom" spans both strict labels.
+        self.assertEqual(
+            current.word_attribution, WordAttribution(4, 1, frozenset({"Speaker E", "Speaker A"}))
+        )
+        self.assertEqual(inferred, [current.utterance_id])
+        self.assertEqual(spans[current.utterance_id], ((0, 600),))
+
+    def test_owner_switch_preserves_whitespace_including_an_unlabelled_point(self):
+        turns, _, _ = self.run_live(
+            Units((" Turn on ", 0, 600), ("\t", 600, 600), (" the light", 600, 1000)),
+            Timeline((0, 600, 5), (600, 1000, 1)),
+            turn_merge_gap_ms=1000,
+            verify_owner_split=MagicMock(return_value=True),
+        )
+        (current,) = turns
+        self.assertEqual(current.text, "Turn on \t the light")
+        self.assertEqual(
+            current.word_attribution, WordAttribution(4, 0, frozenset({"Speaker E", "Speaker A"}))
+        )
 
     def test_edge_attributed_words_are_outside_the_pieces(self):
         units = Units((" Turn the volume", 0, 600), (" down", 600, 800), (" a bit.", 850, 1000))
