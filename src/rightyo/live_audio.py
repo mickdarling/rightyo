@@ -313,6 +313,11 @@ class LiveConfig:
     defer_whisper_prewarm: bool = False
     # Live capture epochs still gate short-window recovery with tracing disabled.
     asr_coverage: CaptureCoverage | None = None
+    # Check the two timeline labels and their exclusive public spans before the
+    # merger would release a wake prefix on a mid-sentence label change (#391).
+    verify_owner_split: (
+        Callable[[str, str, tuple[tuple[int, int], tuple[int, int]]], bool] | None
+    ) = None
 
     def __post_init__(self) -> None:
         identifier(self.session_id, "session_id")
@@ -362,6 +367,8 @@ class LiveConfig:
             raise LiveAudioError("Invalid wake word predicate")
         if self.turn_owner is not None and not callable(self.turn_owner):
             raise LiveAudioError("Invalid owner predicate")
+        if self.verify_owner_split is not None and not callable(self.verify_owner_split):
+            raise LiveAudioError("Invalid owner split predicate")
         if (
             type(self.word_label_coverage) not in (int, float)
             or not math.isfinite(self.word_label_coverage)
@@ -3663,6 +3670,70 @@ class LiveProcessor:
             self._merger.flush(reason="loss")
         self._merger.due(packet.through_ms, None)
 
+    def _join_owner_split(self, first, second, timeline, units) -> bool:
+        """Repair one verified label change inside an uninterrupted public ASR run."""
+        verify = self.config.verify_owner_split
+        gap = second["start_ms"] - first["end_ms"]
+        if (
+            verify is None
+            or not self.config.turn_merge_gap_ms
+            or not 0 <= gap <= min(ASR_TIMING_JITTER_MS, self.config.turn_merge_gap_ms)
+            or first["speaker"] == second["speaker"]
+            or first["start_ms"] < self._unlabelled_before_ms
+            or self._heard_private(first["start_ms"], second["end_ms"])
+            or (
+                self.asr_coverage is not None
+                and not self.asr_coverage.public(
+                    first["start_ms"] * BYTES_PER_MS, second["end_ms"] * BYTES_PER_MS
+                )
+            )
+        ):
+            return False
+        for piece in (first, second):
+            # Require coverage of the entire piece, including between recognizer
+            # units. An untranscribed guest or overlap must veto the repair too.
+            if (
+                piece["speaker"] is None
+                or piece["overlap"]
+                or piece.get("inferred")
+                or piece.get("speaker_conflict")
+                or piece["diarized_head"] != len(piece["text"])
+                or _attribute(piece["start_ms"], piece["end_ms"], timeline)
+                != (piece["speaker"], False)
+                or (self.config.turn_break and self.config.turn_break(piece["text"].strip()))
+            ):
+                return False
+        if gap and any(
+            s["start_ms"] < second["start_ms"] and s["end_ms"] > first["end_ms"] for s in timeline
+        ):
+            return False
+        # A whitespace-only unit can be absent from both groups. Preserve the
+        # recognizer's entire run, trimming only the outer publication padding.
+        text = "".join(unit["text"] for unit in units).strip()
+        if len(text) > MAX_TEXT_CHARS:
+            return False
+        spans = ((first["start_ms"], first["end_ms"]), (second["start_ms"], second["end_ms"]))
+        try:
+            if verify(first["speaker"], second["speaker"], spans) is not True:
+                return False
+        except Exception:  # Unavailable speaker evidence preserves the original boundary.
+            return False
+        # A word straddling different strict labels counts once, as inferred.
+        head = len(first["text"].strip())
+        labels = first["strict_word_labels"]
+        tail = second["strict_word_labels"]
+        if not text[head].isspace():
+            labels[-1] = None
+            tail = tail[1:]
+        labels.extend(tail)
+        # Keep only the first label's diarized head.
+        # _labelled_spans below still excludes the other label's audio (#148).
+        first["text"] = text
+        first["diarized_head"] = head
+        first["end_ms"] = second["end_ms"]
+        first["inferred"] = True
+        return True
+
     def _publish_units(
         self,
         units: list[dict[str, Any]],
@@ -3835,6 +3906,15 @@ class LiveProcessor:
             # Speaker boundaries divided this recognition window. None of the
             # groups can authenticate the statement without the other words.
             self._recognition_loss_end_ms = offset + packet.duration_ms
+            if (
+                len(groups) == 2
+                and provenance == "diarization-timeline"
+                and not loss_before
+                and not loss_after
+                and self._join_owner_split(*groups, relevant, units)
+            ):
+                groups.pop()
+                spoken_span = None  # Never make a split window eligible for a private exit.
         for index, group in enumerate(groups):
             if self.closed or packet.discarded:
                 return

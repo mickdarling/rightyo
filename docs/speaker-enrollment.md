@@ -248,9 +248,11 @@ Step 4b of #137 acts on the bindings. It is off unless the `speaker_id` section 
   `unknown` before a label is scored, while it is `tentative`, or when identification is
   off. The full rules, including precedence and inferred labels, are in
   [the API notes](tool-api.md#roles-from-live-speaker-identification).
-- Binding never holds up a turn. A turn's role reflects the bindings when it is emitted,
-  so your first few seconds of speech in a session (until `bind_min_seconds` of it has
-  been scored) are `unknown`.
+- A turn's role reflects the bindings when it is emitted. Initial binding runs
+  asynchronously, so your first turns can be `unknown`. After speaker renewal an
+  unbound label can wait for its public score. A possible [mid-sentence owner label
+  change](tool-api.md#joined-turns) can also wait up to two seconds for an independent
+  voice check of each piece. This check changes no binding.
 - Loading refuses `"roles": true` without `"live": true`, or without an owner or trusted
   identifier in `speakers`. A diarizer with utterance-local labels is refused at start.
 - With roles on, identification also runs in the web lab, which has no stderr channel; its

@@ -20,7 +20,7 @@ from pathlib import Path
 from rightyo.addressedness import observe_gap, request_shaped
 from rightyo.contracts import MAX_TEXT_CHARS, Addressing, SpeakerPriority
 from rightyo.live_audio import FRAME_BYTES, LiveAudioError, LiveConfig, LiveProcessor
-from rightyo.live_speaker_id import EnrolledRoles
+from rightyo.live_speaker_id import EnrolledRoles, LabelState
 from rightyo.prototype import PrototypeConfig, PrototypeController, PrototypeError
 from rightyo.providers import MockProvider
 from rightyo.tool import listen
@@ -1696,6 +1696,7 @@ class DecisionPathTests(unittest.TestCase):
         pcm=None,
         switch_ms=None,
         diarizer=None,
+        transcriber_backend=None,
         shadow=None,
         captured=None,
         start_private=False,
@@ -1715,7 +1716,7 @@ class DecisionPathTests(unittest.TestCase):
             if captured is not None:
                 captured.append(config)
             backends = {
-                "transcriber": ScriptedTranscriber(texts),
+                "transcriber": transcriber_backend or ScriptedTranscriber(texts),
                 "diarizer": diarizer or ScriptedDiarizer(switch_ms),
             }
             return LiveProcessor(replace(config, **backends), callback)
@@ -1753,6 +1754,90 @@ class DecisionPathTests(unittest.TestCase):
     @staticmethod
     def of(events, kind):
         return [event for event in events if event["type"] == kind]
+
+    def run_owner_split(
+        self, *, gap=0, guest=False, overlap=False, binding=None, private=False, tail="the time?"
+    ):
+        # These synthetic fixtures themselves import the merge helpers above.
+        from test_edge_attribution import Timeline, Units
+        from test_live_speaker_id import GUEST_F0, OWNER_F0, Harness, ToneEmbedder, settings, tone
+
+        harness = Harness(ToneEmbedder(), config=settings(roles=True))
+        shadow = harness.shadow
+        shadow._labels["Speaker E"] = LabelState(
+            state="bound", identity="owner", total=[3, 0, 0], seconds=3, ever_bound=True
+        )
+        if binding:
+            state, identity = binding
+            shadow._labels["Speaker A"] = LabelState(
+                state=state, identity=identity, seconds=3, ever_bound=state == "bound"
+            )
+        start = 1800 + gap
+        end = start + 1600
+        events, provider = self.run_listen(
+            pcm=(
+                tone(1.8, OWNER_F0)
+                + bytes(gap * 32)
+                + tone(1.6, GUEST_F0 if guest else OWNER_F0)
+                + SILENCE * 100
+            ),
+            transcriber_backend=Units((" Haili, can you check", 0, 1800), (" " + tail, start, end)),
+            diarizer=Timeline((0, 1900 if overlap else 1800, 5), (start, end, 1)),
+            conversation={"require_guest_address": True},
+            speakers={"owner": ["owner"]},
+            speaker_id={
+                "python": self.base["whisper_executable"],
+                "model": self.base["whisper_model"],
+                "live": True,
+                "roles": True,
+            },
+            shadow=shadow,
+            start_private=private,
+        )
+        return [e["turn"] for e in self.of(events, "transcript")], events, provider, harness
+
+    def test_verified_owner_label_flip_dispatches_the_entire_question_once(self):
+        for gap, binding in ((0, None), (20, ("unknown", "guest")), (0, ("bound", "owner"))):
+            with self.subTest(gap=gap, binding=binding):
+                turns, events, provider, harness = self.run_owner_split(gap=gap, binding=binding)
+                shadow = harness.shadow
+                self.assertEqual(len(turns), 1)
+                turn = turns[0]
+                self.assertEqual(turn["text"], "Haili, can you check the time?")
+                self.assertEqual((turn["start_ms"], turn["end_ms"]), (0, 3400 + gap))
+                self.assertEqual((turn["speaker_id"], turn["role"]), ("Speaker E", "owner"))
+                self.assertEqual(turn["speaker_provenance"], "diarization-timeline")
+                self.assertNotIn("role_source", self.of(events, "transcript")[0])
+                self.assertEqual(provider.requests, 1)
+                (request,) = self.of(events, "request")
+                self.assertEqual(request["turn"], turn)
+                self.assertEqual(request["decision"]["role"], "owner")
+                self.assertEqual(request["decision"]["strict_speakers"], ["Speaker A", "Speaker E"])
+                self.assertEqual((shadow.inferred, shadow.labelled_ms), (1, 1800))
+                self.assertEqual(shadow.binding("Speaker A"), binding)
+
+    def test_owner_split_preserves_guest_overlap_and_turn_boundaries(self):
+        for options in (
+            {"guest": True},
+            {"binding": ("bound", "guest")},
+            {"binding": ("tentative", "guest")},
+            {"overlap": True},
+            {"gap": 200},
+            {"tail": "never mind"},
+        ):
+            with self.subTest(**options):
+                turns, _, _, _ = self.run_owner_split(**options)
+                self.assertEqual(len(turns), 2)
+                self.assertEqual(turns[0]["text"], "Haili, can you check")
+                expected = None if options.get("overlap") else "Speaker A"
+                self.assertEqual(turns[1]["speaker_id"], expected)
+                self.assertEqual(turns[1]["overlap"], options.get("overlap", False))
+                self.assertNotEqual(turns[1]["role"], "owner")
+
+    def test_private_owner_split_is_never_published_or_scored(self):
+        turns, events, provider, harness = self.run_owner_split(private=True)
+        self.assertEqual((turns, self.of(events, "request"), provider.requests), ([], [], 0))
+        self.assertEqual((harness.shadow.offered, harness.embedder.calls), (0, 0))
 
     def test_split_question_is_decided_once_on_the_merged_turn(self):
         events, provider = self.run_listen()

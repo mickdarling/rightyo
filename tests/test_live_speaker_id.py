@@ -25,7 +25,8 @@ from unittest.mock import MagicMock, patch
 from test_edge_attribution import SPEECH, Timeline, Units
 from test_turn_merge import fragment
 
-from rightyo.contracts import SpeakerPriority, Turn
+from rightyo.asr_trace import CaptureCoverage
+from rightyo.contracts import SpeakerPriority, Turn, WordAttribution
 from rightyo.live_audio import (
     FRAME_BYTES,
     LiveAudioError,
@@ -600,6 +601,81 @@ class ToneEmbedder:
         self.closed = True
 
 
+class OwnerSplitTests(unittest.TestCase):
+    spans = ((0, 1800), (1800, 3400))
+
+    def identifier(self, embedder, **options):
+        shadow = Harness(embedder, config=settings(roles=True, **options)).shadow
+        self.addCleanup(shadow.close)
+        shadow.start()
+        shadow.audio(tone(3.4))
+        return shadow
+
+    def test_both_pieces_need_clear_independent_matches(self):
+        owner, guest, ambiguous = unit(1, 0, 0), unit(0, 1, 0), unit(1, 1, 0)
+        embedder = ScriptedEmbedder([guest, owner, ambiguous, owner, guest, owner, owner])
+        shadow = self.identifier(embedder)
+        for expected in (False, False, False, True):
+            self.assertIs(shadow.matches_owner_pieces("owner", self.spans), expected)
+        self.assertEqual(embedder.calls, 7)
+        self.assertEqual((shadow.offered, shadow.scored, shadow._labels), (0, 0, {}))
+
+    def test_missing_short_or_failed_audio_preserves_boundary(self):
+        shadow = self.identifier(ScriptedEmbedder())
+        for end in (2200, 3600):
+            self.assertFalse(shadow.matches_owner_pieces("owner", ((0, 1800), (1800, end))))
+        failed = self.identifier(ScriptedEmbedder(fail_on=2))
+        self.assertFalse(failed.matches_owner_pieces("owner", self.spans))
+        self.assertTrue(failed.active)
+
+    def test_guest_window_in_a_long_continuation_vetoes_the_join(self):
+        owner, guest = unit(1, 0, 0), unit(0, 1, 0)
+        shadow = self.identifier(ScriptedEmbedder([owner, owner, owner, guest]))
+        shadow.audio(tone(4.4))
+        self.assertFalse(shadow.matches_owner_pieces("owner", ((0, 1800), (1800, 7800))))
+
+    def test_privacy_capture_exclusion_and_playback_veto_the_switch(self):
+        events = SpeechEvents()
+        events.start("shadow-test", duck=True)
+        current = turn(0, 3400)
+        epoch = events.owner_split_epoch(current)
+        self.assertIsNotNone(epoch)
+        events._playbacks.append((1700, 1800))
+        self.assertIsNone(events.owner_split_epoch(current))
+        events._playbacks.clear()
+        events.duck(True, now_ms=0)
+        self.assertIsNone(events.owner_split_epoch(current))
+        events.duck(False, now_ms=0)
+        self.assertIsNot(events.owner_split_epoch(current), epoch)
+        events.exclude_voiceprint_audio(1800 * 32, 1900 * 32)
+        self.assertIsNone(events.owner_split_epoch(current))
+
+    def test_stricter_single_turn_settings_apply_to_the_probe(self):
+        shadow = self.identifier(
+            ScriptedEmbedder([unit(0.8, 0, 0.6)]), single_turn_bind_threshold=0.9
+        )
+        self.assertFalse(shadow.matches_owner_pieces("owner", self.spans))
+        short = self.identifier(
+            ScriptedEmbedder(), single_turn_bind_threshold=0.9, single_turn_bind_min_seconds=1.7
+        )
+        self.assertFalse(short.matches_owner_pieces("owner", self.spans))
+
+    def test_forget_during_a_match_invalidates_the_split(self):
+        embedder = ScriptedEmbedder()
+        shadow = self.identifier(embedder)
+        shadow._labels["Speaker E"] = LabelState(state="bound", identity="owner")
+        roles = EnrolledRoles(SpeakerPriority(owners=("owner",)))
+        roles.source = shadow
+
+        def reset(_pcm):
+            shadow.forget()
+            return unit(1, 0, 0)
+
+        with patch.object(embedder, "embed", side_effect=reset):
+            self.assertFalse(roles.verify_owner_split("Speaker E", "Speaker A", self.spans))
+        self.assertGreater(shadow.epoch, 0)
+
+
 class OwnerRefusalReasonTests(unittest.TestCase):
     def test_reasons_are_read_only_and_enrolled_owner_stays_boolean(self):
         roles = EnrolledRoles(SpeakerPriority(owners=("owner-0",)))
@@ -1003,6 +1079,56 @@ class LabelledSpanTests(unittest.TestCase):
             processor.push_pcm16(SPEECH[offset : offset + FRAME_BYTES * 10])
         processor.finish()
         return turns, spans, inferred
+
+    def test_owner_switch_requires_exclusive_coverage_and_public_capture(self):
+        epoch = object()
+        coverage = CaptureCoverage(lambda: epoch)
+        verify = MagicMock(return_value=True)
+        units = Units((" Check", 0, 500), (" the", 500, 700), (" time", 800, 1000))
+        segments = ((0, 500, 5), (500, 1000, 1))
+        options = dict(turn_merge_gap_ms=1000, verify_owner_split=verify, asr_coverage=coverage)
+        turns, _, _ = self.run_live(units, Timeline(*segments), **options)
+        self.assertEqual(len(turns), 2)  # Missing capture stamp.
+        coverage.capture(0, len(SPEECH), epoch, 0)
+        turns, _, _ = self.run_live(units, Timeline(*segments, (720, 760, 2)), **options)
+        self.assertEqual(len(turns), 2)  # Overlap between words.
+        verify.assert_not_called()
+        turns, spans, inferred = self.run_live(units, Timeline(*segments), **options)
+        verify.assert_called_once_with("Speaker E", "Speaker A", ((0, 500), (500, 1000)))
+        (current,) = turns
+        self.assertEqual(current.text, "Check the time")
+        self.assertEqual(inferred, [current.utterance_id])
+        self.assertEqual(spans[current.utterance_id], ((0, 500),))
+
+    def test_owner_switch_inside_a_word_preserves_text_and_counts_the_word_once(self):
+        turns, spans, inferred = self.run_live(
+            Units((" Turn on the bed", 0, 600), ("room light", 600, 1000)),
+            Timeline((0, 600, 5), (600, 1000, 1)),
+            turn_merge_gap_ms=1000,
+            verify_owner_split=MagicMock(return_value=True),
+        )
+        (current,) = turns
+        self.assertEqual(current.text, "Turn on the bedroom light")
+        self.assertEqual(current.speaker_id, "Speaker E")
+        # Only "bedroom" spans both strict labels.
+        self.assertEqual(
+            current.word_attribution, WordAttribution(4, 1, frozenset({"Speaker E", "Speaker A"}))
+        )
+        self.assertEqual(inferred, [current.utterance_id])
+        self.assertEqual(spans[current.utterance_id], ((0, 600),))
+
+    def test_owner_switch_preserves_whitespace_including_an_unlabelled_point(self):
+        turns, _, _ = self.run_live(
+            Units((" Turn on ", 0, 600), ("\t", 600, 600), (" the light", 600, 1000)),
+            Timeline((0, 600, 5), (600, 1000, 1)),
+            turn_merge_gap_ms=1000,
+            verify_owner_split=MagicMock(return_value=True),
+        )
+        (current,) = turns
+        self.assertEqual(current.text, "Turn on \t the light")
+        self.assertEqual(
+            current.word_attribution, WordAttribution(4, 0, frozenset({"Speaker E", "Speaker A"}))
+        )
 
     def test_edge_attributed_words_are_outside_the_pieces(self):
         units = Units((" Turn the volume", 0, 600), (" down", 600, 800), (" a bit.", 850, 1000))

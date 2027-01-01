@@ -1453,6 +1453,30 @@ class PrototypeController:
 
         return owner
 
+    def _owner_split_check(self):
+        """Verify a public switch without holding any host lock during local scoring."""
+        roles, events, stop = self._enrolled_roles, self._events, self._stop
+        if (
+            roles is None
+            or not roles.priority.owners
+            or not isinstance(events, SpeechEvents)
+            or self.config.transcriber["kind"] != "whisper.cpp"
+        ):
+            return None
+
+        def verify(first, second, spans):
+            span = SimpleNamespace(start_ms=spans[0][0], end_ms=spans[1][1])
+            epoch = events.owner_split_epoch(span)
+            return (
+                epoch is not None
+                and not stop.is_set()
+                and roles.verify_owner_split(first, second, spans)
+                and not stop.is_set()
+                and events.owner_split_epoch(span) is epoch
+            )
+
+        return verify
+
     def _turn_unfinished(self):
         """The predicate for turns held despite end-of-turn's "complete" (#199), or None.
 
@@ -1809,6 +1833,7 @@ class PrototypeController:
                     # A lone wake word joins the owner's following sentence (#230).
                     turn_wake_word=wake_word,
                     turn_owner=owner,
+                    verify_owner_split=self._owner_split_check(),
                     # The owner's own turns wait longer for a continuation (#735).
                     turn_owner_pause_ms=self.config.turn_owner_pause_ms,
                     end_of_turn_threshold=settings.threshold if settings else 0.5,
