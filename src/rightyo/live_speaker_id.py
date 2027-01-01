@@ -26,8 +26,9 @@ Embedding runs on a dedicated worker thread behind a small bounded queue, never 
 audio thread: when the worker is busy, a turn is dropped and counted. A worker that fails
 is reported once and switches shadow identification off for the rest of the session; the
 normal live scoring stays asynchronous. After a renewal, unbound roles wait for their
-own score before publication. A possible mid-sentence owner label switch can also wait
-for an isolated check of both pieces. Neither check holds the controller lock. Audio is never
+own score before publication, as do warmup joins on an unbound label. A possible
+mid-sentence owner label switch can also wait for an isolated check of both pieces.
+Neither check holds the controller lock. Audio is never
 written: the ring holds at most `RING_MS` of PCM in memory by default
 (`audio_retention.speaker_ring_seconds` sets it, #226) and is cleared when the session ends.
 
@@ -880,7 +881,7 @@ class ShadowSpeakerId:
     ) -> None:
         """Queue one finalized turn for scoring; never raises.
 
-        `wait` is used only for unbound public roles after a renewal: finish this turn's
+        `wait` is used for unbound public roles after a renewal or warmup join: finish this turn's
         scoring before its role is first published. The embedder owns its request timeout;
         worker failure/discard also releases the waiter.
         Normal shadow scoring remains asynchronous.

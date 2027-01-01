@@ -770,6 +770,7 @@ class WordAttribution:
 _INTERNAL_TURN_FIELDS = frozenset(
     {
         "word_attribution",
+        "enrollment_join",
         "recognition_loss_end_ms",
         "acoustic_span_ms",
         "exit_available",
@@ -795,6 +796,7 @@ class Turn:
     speaker_provenance: str = "unknown"
     # Internal evidence from the processor, outside the transcript/replay contract.
     word_attribution: WordAttribution | None = field(default=None, kw_only=True, compare=False)
+    enrollment_join: bool = field(default=False, kw_only=True, compare=False)
     recognition_loss_end_ms: int = field(default=0, kw_only=True, compare=False)
     # Stream-relative observed speech edges for the private split clock.
     acoustic_span_ms: tuple[int, int] | None = field(default=None, kw_only=True, compare=False)

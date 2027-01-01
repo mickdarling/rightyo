@@ -249,8 +249,9 @@ Step 4b of #137 acts on the bindings. It is off unless the `speaker_id` section 
   off. The full rules, including precedence and inferred labels, are in
   [the API notes](tool-api.md#roles-from-live-speaker-identification).
 - A turn's role reflects the bindings when it is emitted. Initial binding runs
-  asynchronously, so your first turns can be `unknown`. After speaker renewal an
-  unbound label can wait for its public score. A possible [mid-sentence owner label
+  asynchronously for ordinary turns, so your first turns can be `unknown`. After
+  speaker renewal or a [warmup join](tool-api.md#joined-turns), an unbound label
+  can wait for its public score. A possible [mid-sentence owner label
   change](tool-api.md#joined-turns) can also wait up to two seconds for an independent
   voice check of each piece. This check changes no binding.
 - Loading refuses `"roles": true` without `"live": true`, or without an owner or trusted

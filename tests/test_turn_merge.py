@@ -202,6 +202,42 @@ class TurnMergerTests(unittest.TestCase):
         self.merger.due(5000, 1901)
         self.assertEqual(self.texts(), ["Haili, what time is"])
 
+    def test_complete_window_edge_allows_one_frame_of_enrollment_warmup(self):
+        for first, last in (("unknown", "owner"), ("owner", "unknown"), ("unknown", "unknown")):
+            for gap in (0, 20):
+                with self.subTest(first=first, last=last, gap=gap):
+                    self.emitted.clear()
+                    self.merger.offer(
+                        dict(fragment("check the", 8130, 18240), role=first), complete=True
+                    )
+                    self.merger.due(19500, 18240 + gap)
+                    self.merger.offer(dict(fragment("clock", 18240 + gap, 19500), role=last))
+                    self.merger.flush()
+                    self.assertEqual(self.texts(), ["check the clock"])
+                    role = "owner" if "owner" in (first, last) else "unknown"
+                    self.assertEqual(self.emitted[0]["role"], role)
+
+    def test_warmup_never_crosses_speaker_or_role_boundaries(self):
+        for speaker in (None, ""):
+            self.emitted.clear()
+            self.merger.offer(dict(fragment("one", 0, 100, speaker), role="unknown"))
+            self.merger.offer(dict(fragment("two", 100, 200, speaker), role="unknown"))
+            self.merger.flush()
+            self.assertEqual(self.texts(), ["one", "two"])
+        for speaker, first, last, gap in (
+            (GUEST, "unknown", "owner", 0),
+            (GUEST, "owner", "owner", 0),
+            (OWNER, "owner", "participant", 0),
+            (OWNER, "guest", "owner", 0),
+            (OWNER, "unknown", "owner", 21),
+        ):
+            with self.subTest(speaker=speaker, first=first, last=last, gap=gap):
+                self.emitted.clear()
+                self.merger.offer(dict(fragment("check the", 8130, 18240), role=first))
+                self.merger.offer(dict(fragment("clock", 18240 + gap, 19500, speaker), role=last))
+                self.merger.flush()
+                self.assertEqual(self.texts(), ["check the", "clock"])
+
     def test_span_and_text_bounds_stop_joining(self):
         merger = TurnMerger(1000, 2000, self.emitted.append)
         merger.offer(fragment("one", 0, 900))
@@ -299,6 +335,40 @@ class WakeWordJoinTests(unittest.TestCase):
 
     def pairs(self):
         return [(item["text"], item["speaker"]) for item in self.emitted]
+
+    def test_late_wake_prefix_waits_for_open_speech_then_warming_label(self):
+        for text in ("Jarvis, I", "Jarvis, the", "Jarvus, can"):
+            with self.subTest(text=text):
+                self.emitted.clear()
+                self.merger.offer(fragment(text, 6240, 7830, None), complete=True)
+                self.merger.due(18400, 8130)
+                self.assertEqual(self.emitted, [])
+                self.merger.offer(dict(fragment("check the", 8130, 18240), role="unknown"))
+                self.merger.offer(dict(fragment("clock", 18240, 19500), role="owner"))
+                self.merger.flush()
+                self.assertEqual(self.pairs(), [(text + " check the clock", OWNER)])
+                self.assertTrue(self.emitted[0]["inferred"])
+                self.assertEqual(self.emitted[0]["role"], "owner")
+
+    def test_prefix_deadline_and_conflicts(self):
+        prefix = fragment("Jarvis, I", 6240, 7830, None)
+        self.merger.offer(prefix)
+        self.merger.due(8329, None)
+        self.assertEqual(self.emitted, [])
+        self.merger.due(8330, None)
+        self.assertEqual(self.emitted, [prefix])
+        for role, start, conflict in (
+            ("unknown", 8331, set()),
+            ("participant", 8130, set()),
+            ("guest", 8130, set()),
+            ("owner", 8130, {GUEST}),
+        ):
+            with self.subTest(role=role, start=start, conflict=conflict):
+                self.emitted.clear()
+                self.merger.offer(dict(prefix, speaker_conflict=conflict))
+                self.merger.offer(dict(fragment("agree", start, 9000), role=role))
+                self.merger.flush()
+                self.assertEqual(self.pairs(), [("Jarvis, I", None), ("agree", OWNER)])
 
     def test_owner_continuation_joins_at_0_300_and_1000_ms(self):
         for gap in (0, 300, 1000):
@@ -1754,6 +1824,84 @@ class DecisionPathTests(unittest.TestCase):
     @staticmethod
     def of(events, kind):
         return [event for event in events if event["type"] == kind]
+
+    def test_partial_guest_label_vetoes_wake_prefix_inference(self):
+        from test_edge_attribution import Timeline, Units
+
+        events, _ = self.run_listen(
+            pcm=VOICE * 90 + SILENCE * 100,
+            transcriber_backend=Units((" Haili, I", 0, 600), (" need help.", 900, 1800)),
+            diarizer=Timeline((0, 300, 2), (900, 1800, 1)),
+            speakers={"owner": [OWNER]},
+        )
+        self.assertEqual(
+            [(e["turn"]["speaker_id"], e["turn"]["text"]) for e in self.of(events, "transcript")],
+            [(None, "Haili, I"), (OWNER, "need help.")],
+        )
+
+    def run_warmup(self, *, private=False):
+        from test_live_speaker_id import OWNER_F0, Harness, ToneEmbedder, settings, tone
+
+        class WindowScript:
+            recognizer_id = "scripted-warmup"
+
+            def __init__(self):
+                self.windows = iter(
+                    (
+                        ((" Jarvis, I", 0, 1590), (" need a reminder about", 1890, 12000)),
+                        ((" the library books.", 0, 1260),),
+                    )
+                )
+
+            def transcribe(self, pcm, register=None):
+                return [
+                    {"text": text, "start_ms": start, "end_ms": end}
+                    for text, start, end in next(self.windows)
+                ]
+
+        # 240 ms pre-roll puts the first window at 6240. It reaches the 12 s
+        # cap at 18240, with the first two groups already in the same decode.
+        harness = Harness(ToneEmbedder(), config=settings(roles=True))
+        events, provider = self.run_listen(
+            pcm=SILENCE * 324 + tone(13.02, OWNER_F0) + SILENCE * 120,
+            transcriber_backend=WindowScript(),
+            diarizer=LateLabelDiarizer(8130, 1),
+            addressing={"names": ["Jarvis"]},
+            speakers={"owner": ["owner"]},
+            speaker_id={
+                "python": self.base["whisper_executable"],
+                "model": self.base["whisper_model"],
+                "live": True,
+                "roles": True,
+            },
+            shadow=harness.shadow,
+            start_private=private,
+        )
+        return events, provider, harness
+
+    def test_fresh_session_wake_prefix_dispatches_one_enrolled_request(self):
+        events, provider, harness = self.run_warmup()
+        (transcript,) = self.of(events, "transcript")
+        turn = transcript["turn"]
+        self.assertEqual(turn["text"], "Jarvis, I need a reminder about the library books.")
+        self.assertEqual((turn["start_ms"], turn["end_ms"]), (6240, 19500))
+        self.assertNotIn("enrollment_join", turn)
+        self.assertEqual((turn["speaker_id"], turn["role"]), (OWNER, "owner"))
+        self.assertEqual(provider.requests, 1)
+        (request,) = self.of(events, "request")
+        self.assertEqual(request["turn"], turn)
+        self.assertEqual(request["decision"]["label"], "attend")
+        self.assertEqual(request["decision"]["role"], "owner")
+        self.assertEqual((harness.shadow.offered, harness.shadow.inferred), (1, 1))
+        self.assertEqual(harness.shadow.labelled_ms, 19500 - 8130)
+
+    def test_private_warmup_produces_no_public_turn_or_speaker_evidence(self):
+        events, provider, harness = self.run_warmup(private=True)
+        self.assertEqual({event["type"] for event in events}, {"session"})
+        self.assertEqual(provider.requests, 0)
+        self.assertEqual((harness.shadow.offered, harness.embedder.calls), (0, 0))
+        self.assertEqual(harness.shadow.labelled_ms, 0)
+        self.assertIsNone(harness.shadow.binding(OWNER))
 
     def run_owner_split(
         self, *, gap=0, guest=False, overlap=False, binding=None, private=False, tail="the time?"
